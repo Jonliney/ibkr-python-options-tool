@@ -45,11 +45,19 @@ deterministic simulated positions:
 The simulated-data header is deliberately prominent and the process never
 opens a TWS connection or exposes order transmission.
 
+In **Settings → Layer defaults**, **All DTE** supplies the fallback LMT target
+and STP loss percentages. Use **Add DTE range** to set overrides for inclusive,
+non-overlapping ranges of days to expiry. DTE counts calendar days in New York
+time, with expiration day counted as 0. The presets populate new draft layers
+and Build Draft. Existing draft prices and working orders retain their values.
+
 ## Trade history collection
 
-The read-only [trade history collector](docs/TRADE_HISTORY_COLLECTOR.md) saves
-one-minute option bid high/low/close bars, fills and position observations to a
-local SQLite database. Run it separately from the desktop app:
+Enable **Collect price history** in the desktop **Settings** to save one-minute
+option bid prices while the app is open. The setting is off by default and is
+remembered across restarts. The read-only
+[trade history collector](docs/TRADE_HISTORY_COLLECTOR.md) can also run from the
+command line:
 
 ```sh
 .venv/bin/ibkr-options-manager collect --account DU1234567
@@ -92,6 +100,12 @@ journal-proven app-owned, complete active OCA pairs, **Sell now
 cancels that layer's app-owned LMT/STP pair, verifies the cancellation, then
 submits a standalone MKT without touching external orders. See
 [paper-execution notes](docs/PAPER_EXECUTION.md).
+
+The [full manual QA checklist](docs/MANUAL_QA_CHECKLIST.md) is the end-user
+sign-off plan for every identified desktop action and flow, including Dashboard,
+Analysis, settings, drafts, execution, history, accessibility and recovery.
+It requires personally performed steps, verified expected results and separate
+evidence for each variant; blocked or unobserved cases cannot count as passed.
 
 The [manual paper-TWS acceptance suite](docs/MANUAL_TWS_ACCEPTANCE.md) provides
 contract fixtures, exact quantities, bracket/trailing/market-exit journeys,

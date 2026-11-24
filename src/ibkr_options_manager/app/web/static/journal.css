@@ -86,10 +86,12 @@
 .journal-empty h2 { margin-bottom: .75rem; }
 .journal-chart-empty { display: flex; align-items: center; justify-content: center; min-height: 13.5rem; }
 .journal-entry-picker { display: flex; align-items: center; gap: .8rem; margin-bottom: 1.25rem; }
-.journal-price-chart { display: block; width: 100%; height: 19rem; margin-top: 1rem; }
+.journal-price-chart { display: block; width: 100%; height: 19rem; margin-top: 1rem; --journal-price-gain: #6ee7b7; --journal-price-loss: #fda4af; }
 .journal-analysis .journal-section-heading { margin: 1.75rem 0 0; }
-.journal-price-range { fill: rgb(110 231 183 / 13%); }
-.journal-price-line { stroke: #6ee7b7; stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
+.journal-price-above { stop-color: var(--journal-price-gain); }
+.journal-price-below { stop-color: var(--journal-price-loss); }
+.journal-price-range { fill-opacity: .13; }
+.journal-price-line { stroke-width: 2; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
 .journal-exit-line { stroke: #e5e5e5; stroke-width: 1; stroke-dasharray: 2 3; }
 .journal-sequence-layout { display: grid; grid-template-columns: 1fr 1fr; gap: 2rem; border-top: 1px solid var(--border); border-bottom: 1px solid var(--border); margin-top: 1.5rem; padding: 1.5rem 0; }
 .journal-insight-label { font-size: 1rem; font-weight: 550; margin: .8rem 0 .5rem; }
@@ -126,7 +128,8 @@
 .journal-equity-point, .journal-price-point { fill: #6ee7b7; cursor: pointer; outline: none; }
 .journal-price-point { opacity: 0; pointer-events: none; }
 .journal-price-point.is-selected { opacity: 1; }
-.journal-equity-point.is-selected, .journal-equity-point:focus-visible, .journal-price-point.is-selected, .journal-price-point:focus-visible { fill: var(--foreground); stroke: #6ee7b7; stroke-width: 2; r: 5.5; }
+:is(.journal-equity-point,.journal-price-point):is(.is-selected,:focus-visible) { fill: var(--foreground); stroke-width: 2; r: 5.5; }
+.journal-equity-point:is(.is-selected,:focus-visible) { stroke: #6ee7b7; }
 .journal-interactive-price { position: relative; width: 100%; min-width: 0; }
 .journal-interactive-price .journal-chart-tooltip { pointer-events: none; }
 .journal-chart-tooltip { position: absolute; z-index: 5; width: max-content; max-width: min(20rem, 100%); box-sizing: border-box; padding: .65rem .85rem; border: 1px solid var(--border); border-radius: .375rem; background: var(--popover, var(--background)); color: var(--foreground); font-size: .75rem; line-height: 1.6; font-variant-numeric: tabular-nums; overflow-wrap: anywhere; pointer-events: auto; }
@@ -154,7 +157,10 @@
 .journal-scenario-label input::-webkit-inner-spin-button, .journal-scenario-label input::-webkit-outer-spin-button { appearance: none; margin: 0; }
 .journal-scenario-label input[aria-invalid="true"] { border-color: #fda4af; }
 .journal-scenario-label [data-scenario-grip] { cursor: ns-resize; }
-.journal-price-extreme { fill: var(--background); stroke: #6ee7b7; stroke-width: 2; cursor: help; }
+.journal-price-extreme { fill: var(--background); stroke: var(--foreground); stroke-width: 2; cursor: help; }
+.journal-price-point:is(.is-selected,:focus-visible) { stroke: var(--foreground); }
+:is(.journal-price-extreme,.journal-price-point:is(.is-selected,:focus-visible))[data-return-tone="journal-positive"] { stroke: var(--journal-price-gain); }
+:is(.journal-price-extreme,.journal-price-point:is(.is-selected,:focus-visible))[data-return-tone="journal-negative"] { stroke: var(--journal-price-loss); }
 .journal-extreme-label { fill: var(--foreground); font-weight: 600; pointer-events: none; }
 .journal-interactive-price.is-dragging { cursor: ns-resize; user-select: none; }
 @media (pointer: coarse) { .journal-scenario-hit { stroke-width: 24; } .journal-scenario-label { min-height: 2.5rem; } }

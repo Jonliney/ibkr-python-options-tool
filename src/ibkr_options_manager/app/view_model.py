@@ -401,6 +401,7 @@ class PlannerViewModel:
         form: PlanForm | None = None,
         *,
         include_quote: bool = True,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> ViewState:
         settings = self._settings
         if settings is None:
@@ -438,6 +439,7 @@ class PlannerViewModel:
                     option_con_id=con_id,
                     timeout_seconds=settings.timeout_seconds,
                     include_quote=include_quote,
+                    confirmed_cancelled_order_ids=confirmed_cancelled_order_ids,
                 )
             )
         except Exception as error:  # the GUI boundary must fail closed

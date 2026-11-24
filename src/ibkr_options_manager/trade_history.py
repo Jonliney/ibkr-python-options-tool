@@ -8,7 +8,8 @@ from __future__ import annotations
 
 import json
 import sqlite3
-from dataclasses import asdict, dataclass
+from collections.abc import Callable
+from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
@@ -102,6 +103,30 @@ def _decode_contract(payload: str) -> CapturedContract:
     return CapturedContract(**data)
 
 
+def _merge_fill_payload(saved: str, incoming: str) -> str:
+    """The history reader may omit commission fields supplied by the desktop."""
+    previous, observed = json.loads(saved), json.loads(incoming)
+    for field in ("quantity", "price"):
+        if Decimal(previous[field]) == Decimal(observed[field]):
+            observed[field] = previous[field]
+    extra = {}
+    for field, missing in (("realized_pnl", None), ("currency", "")):
+        old = previous.pop(field, missing)
+        new = observed.pop(field, missing)
+        if (
+            old != missing
+            and new != missing
+            and (
+                Decimal(old) != Decimal(new) if field == "realized_pnl" else old != new
+            )
+        ):
+            raise ValueError("execution ID reused with conflicting evidence")
+        extra[field] = old if old != missing else new
+    if previous != observed:
+        raise ValueError("execution ID reused with conflicting evidence")
+    return json.dumps(observed | extra, sort_keys=True)
+
+
 def execution_epoch(value: str, fallback_zone: str | None = None) -> int | None:
     """Normalize only times with an explicit zone; reject DST ambiguity."""
     parts = value.split()
@@ -125,7 +150,13 @@ def execution_epoch(value: str, fallback_zone: str | None = None) -> int | None:
 class TradeHistoryStore:
     """SQLite transactions keep bars and acknowledged request cursors together."""
 
-    def __init__(self, path: Path, execution_timezone: str | None = None) -> None:
+    def __init__(
+        self,
+        path: Path,
+        execution_timezone: str | None = None,
+        *,
+        read_only: bool = False,
+    ) -> None:
         if execution_timezone is not None:
             try:
                 ZoneInfo(execution_timezone)
@@ -133,6 +164,11 @@ class TradeHistoryStore:
                 raise ValueError("unknown TWS execution timezone") from error
         self.execution_timezone = execution_timezone
         self.path = path
+        if read_only:
+            self.db = sqlite3.connect(
+                path.resolve().as_uri() + "?mode=ro", uri=True, timeout=1
+            )
+            return
         path.parent.mkdir(parents=True, exist_ok=True)
         self.db = sqlite3.connect(path)
         self.db.execute("PRAGMA foreign_keys=ON")
@@ -243,23 +279,39 @@ class TradeHistoryStore:
                 or fill.price < 0
             ):
                 raise ValueError("invalid execution evidence")
+        position_ids: set[int] = set()
         for position in discovery.positions:
+            con_id = position.contract.con_id
+            resolved = contracts.get(con_id)
             if (
                 position.account != account
-                or position.contract.con_id not in contracts
+                or resolved is None
+                or con_id in position_ids
+                or contract_identity(position.contract) != contract_identity(resolved)
                 or not position.quantity.is_finite()
                 or position.quantity <= 0
                 or not position.average_cost.is_finite()
                 or position.average_cost < 0
             ):
                 raise ValueError("invalid position evidence")
+            position_ids.add(con_id)
         with self.db:
-            if discovery.positions_complete:
+            # Serialize the evidence checks with their writes across collectors.
+            self.db.execute("BEGIN IMMEDIATE")
+            if discovery.positions_complete or position_ids:
                 previous_capture = self.db.execute(
                     "SELECT observed_at FROM portfolio_captures WHERE account=?",
                     (account,),
                 ).fetchone()
-                if previous_capture and previous_capture[0] > now:
+                newer_positions = self.db.execute(
+                    "SELECT con_id FROM portfolio_state "
+                    "WHERE account=? AND last_seen>?",
+                    (account, now),
+                ).fetchall()
+                if (previous_capture and previous_capture[0] > now) or any(
+                    discovery.positions_complete or con_id in position_ids
+                    for (con_id,) in newer_positions
+                ):
                     raise ValueError("portfolio observation predates saved state")
             if discovery.errors:
                 self.db.execute(
@@ -292,12 +344,20 @@ class TradeHistoryStore:
                     "SELECT payload FROM fills WHERE account=? AND exec_id=?",
                     (account, fill.exec_id),
                 ).fetchone()
-                if old and old[0] != payload:
-                    raise ValueError("execution ID reused with conflicting evidence")
-                self.db.execute(
-                    "INSERT OR IGNORE INTO fills VALUES(?,?,?,?)",
-                    (account, fill.exec_id, fill.con_id, payload),
-                )
+                if old:
+                    if old[0] != payload:
+                        payload = _merge_fill_payload(old[0], payload)
+                        if payload != old[0]:
+                            self.db.execute(
+                                "UPDATE fills SET payload=? "
+                                "WHERE account=? AND exec_id=?",
+                                (payload, account, fill.exec_id),
+                            )
+                else:
+                    self.db.execute(
+                        "INSERT INTO fills VALUES(?,?,?,?)",
+                        (account, fill.exec_id, fill.con_id, payload),
+                    )
                 timestamp = execution_epoch(fill.time, self.execution_timezone)
                 if timestamp is not None:
                     previous_time = self.db.execute(
@@ -346,14 +406,13 @@ class TradeHistoryStore:
                     (account, con_id, *values, now, now),
                 )
             if discovery.positions_complete:
-                current = {p.contract.con_id for p in discovery.positions}
                 previous_rows = self.db.execute(
                     "SELECT con_id,quantity,average_cost FROM portfolio_state "
                     "WHERE account=? AND closed_at IS NULL",
                     (account,),
                 ).fetchall()
                 for con_id, _quantity, cost in previous_rows:
-                    if con_id in current:
+                    if con_id in position_ids:
                         continue
                     self.db.execute(
                         "UPDATE portfolio_state SET quantity='0',last_seen=?,"
@@ -370,12 +429,15 @@ class TradeHistoryStore:
                     (account, now),
                 )
 
-    def tracked(self, account: str) -> list[tuple[CapturedContract, int]]:
+    def tracked(
+        self, account: str, *, con_id: int | None = None
+    ) -> list[tuple[CapturedContract, int]]:
         return [
             (_decode_contract(row[0]), row[1])
             for row in self.db.execute(
-                "SELECT identity,cursor FROM contracts WHERE account=? ORDER BY con_id",
-                (account,),
+                "SELECT identity,cursor FROM contracts WHERE account=? "
+                "AND (? IS NULL OR con_id=?) ORDER BY con_id",
+                (account, con_id, con_id),
             )
         ]
 
@@ -446,17 +508,37 @@ class TradeHistoryCollector:
     def __init__(self, store: TradeHistoryStore, source: HistorySource) -> None:
         self.store, self.source = store, source
 
-    def collect(self, request: PortfolioRequest, now: int) -> dict[str, int]:
-        discovery = self.source.discover(request)
-        self.store.register(request.expected_account, discovery, now)
+    def collect(
+        self,
+        request: PortfolioRequest,
+        now: int,
+        *,
+        record_positions: bool = True,
+        stop_requested: Callable[[], bool] | None = None,
+        preferred_con_id: int | None = None,
+    ) -> dict[str, int]:
         counts = {
             "contracts": 0,
             "bars": 0,
-            "errors": len(discovery.errors),
+            "errors": 0,
             "expired": 0,
         }
+        if stop_requested is not None and stop_requested():
+            return counts
+        discovery = self.source.discover(request)
+        if stop_requested is not None and stop_requested():
+            return counts
+        counts["errors"] = len(discovery.errors)
+        if not record_positions:
+            discovery = replace(discovery, positions=(), positions_complete=False)
+        self.store.register(request.expected_account, discovery, now)
         end = now // 60 * 60  # never persist the still-forming minute
-        for contract, cursor in self.store.tracked(request.expected_account):
+        tracked = self.store.tracked(request.expected_account)
+        if preferred_con_id is not None:
+            tracked.sort(key=lambda item: item[0].con_id != preferred_con_id)
+        for contract, cursor in tracked:
+            if stop_requested is not None and stop_requested():
+                break
             counts["contracts"] += 1
             # Allow the expiration date through the latest possible exchange day.
             # This is a request cutoff only, never an inferred settlement value.
@@ -480,11 +562,17 @@ class TradeHistoryCollector:
             if end - start > 86400:
                 # A stubborn old gap must not prevent saving the final session now.
                 windows.append((end - 86400, end, False))
+                if contract.con_id == preferred_con_id:
+                    windows.reverse()
             for start, stop, advance in windows:
+                if stop_requested is not None and stop_requested():
+                    return counts
                 if start >= stop:
                     continue
                 try:
                     bars = self.source.history(request, contract, start, stop)
+                    if stop_requested is not None and stop_requested():
+                        return counts
                     self.store.record(
                         request.expected_account,
                         contract,
@@ -494,6 +582,8 @@ class TradeHistoryCollector:
                         advance=advance,
                     )
                 except (RuntimeError, ValueError, OSError) as error:
+                    if stop_requested is not None and stop_requested():
+                        return counts
                     self.store.record(
                         request.expected_account,
                         contract,

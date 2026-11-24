@@ -18,6 +18,7 @@ from PySide6.QtWebEngineWidgets import QWebEngineView
 from PySide6.QtWidgets import QMainWindow
 
 from ..execution import PaperExecutionService
+from .layer_defaults import DEFAULT_LAYER_SETTINGS, LayerDefaults
 from .view_model import PlannerViewModel
 from .web import StarUIWorkbench
 
@@ -46,6 +47,10 @@ class StarUIPlannerWindow(QMainWindow):
         observe_positions: bool = False,
         observer_client_id: int = 18,
         save_account: Callable[[str], None] | None = None,
+        layer_defaults: LayerDefaults = DEFAULT_LAYER_SETTINGS,
+        save_defaults: Callable[[LayerDefaults], None] | None = None,
+        collect_price_history: bool = False,
+        save_collection: Callable[[bool], None] | None = None,
         demo_journal_dir: TemporaryDirectory[str] | None = None,
         history_path: Path | None = None,
         home_dashboard: bool = False,
@@ -63,6 +68,10 @@ class StarUIPlannerWindow(QMainWindow):
             observe_positions=observe_positions,
             observer_client_id=observer_client_id,
             save_account=save_account,
+            layer_defaults=layer_defaults,
+            save_defaults=save_defaults,
+            collect_price_history=collect_price_history,
+            save_collection=save_collection,
             history_path=history_path,
             home_dashboard=home_dashboard,
         )

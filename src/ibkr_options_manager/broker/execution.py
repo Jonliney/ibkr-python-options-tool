@@ -431,6 +431,15 @@ class IbkrPaperExecutionBroker:
             or snapshot.position.quantity != plan.quantity
         ):
             raise ExecutionBlocked("the market exit no longer matches the position")
+        execution_request_id = 71
+        cancelled_order_ids = {
+            order_id
+            for pair in plan.pairs
+            if pair.client_id == client_id
+            for order_id in (pair.target_order_id, pair.stop_order_id)
+        }
+        if plan.trail is not None and plan.trail.order.client_id == client_id:
+            cancelled_order_ids.add(plan.trail.order.order_id)
         imports = _load_ibapi()
         from ibapi.execution import ExecutionFilter
         from ibapi.order import Order
@@ -514,6 +523,14 @@ class IbkrPaperExecutionBroker:
 
             def error(self, req_id: int, *args: Any) -> None:
                 code, message = _parse_error_arguments(args)
+                if (
+                    code == 202
+                    and req_id > 0
+                    and req_id in cancelled_order_ids
+                    and req_id
+                    not in {execution_request_id, self.next_id, self.order_id}
+                ):
+                    return
                 if code not in _INFORMATIONAL_ERROR_CODES:
                     self.errors.append(f"IBKR error {code}: {message}")
 
@@ -531,7 +548,7 @@ class IbkrPaperExecutionBroker:
                 raise ExecutionBlocked("TWS did not issue an order ID")
             app.reqAllOpenOrders()
             app.reqPositions()
-            app.reqExecutions(71, ExecutionFilter())
+            app.reqExecutions(execution_request_id, ExecutionFilter())
             for event in (app.orders_done, app.positions_done, app.fills_done):
                 if not event.wait(max(0, deadline - monotonic())):
                     raise ExecutionBlocked(
@@ -724,7 +741,9 @@ class IbkrPaperExecutionBroker:
                 self.next_order_id = 0
                 self.outside_rth_ignored: set[int] = set()
                 self.orders: dict[int, tuple[Any, Any, str]] = {}
-                self.scan: dict[int, tuple[Any, Any, str]] | None = None
+                self.scan: dict[tuple[int, int, int], tuple[Any, Any, str]] | None = (
+                    None
+                )
                 self.orders_done, self.positions_done, self.fills_done = (
                     Event() for _ in range(3)
                 )
@@ -744,45 +763,37 @@ class IbkrPaperExecutionBroker:
                 order: Any,
                 state: Any,
             ) -> None:
-                self.next_order_id = max(self.next_order_id, int(order_id) + 1)
-                if int(order_id) in submitted:
+                order_id = int(order_id)
+                self.next_order_id = max(self.next_order_id, order_id + 1)
+                observed_client = int(getattr(order, "clientId", -1))
+                perm_id = int(getattr(order, "permId", 0) or 0)
+                record = (
+                    copy(contract), copy(order), str(getattr(state, "status", ""))
+                )
+                if self.scan is not None:
+                    self.scan[perm_id, observed_client, order_id] = record
+                if order_id in submitted and observed_client == client_id:
                     differences = list(
                         _bracket_order_mismatches(
                             order,
-                            submitted[int(order_id)],
-                            outside_rth_ignored=int(order_id)
-                            in self.outside_rth_ignored,
+                            submitted[order_id],
+                            outside_rth_ignored=order_id in self.outside_rth_ignored,
                         )
                     )
                     if not _same_option_identity(contract, snapshot):
                         differences.append(
                             "contract identity differs from verified option"
                         )
-                    if int(getattr(order, "clientId", -1)) != client_id:
-                        differences.append(
-                            f"clientId expected={client_id!r} "
-                            f"observed={getattr(order, 'clientId', None)!r}"
-                        )
                     if differences:
                         self.errors.append(
                             "The acknowledged bracket does not match "
                             "the submitted order: " + "; ".join(differences)
                         )
-                perm_id = int(getattr(order, "permId", 0) or 0)
-                if (
-                    self.acks.get(int(order_id), 0) > 0
-                    and self.acks[int(order_id)] != perm_id
-                ):
-                    self.errors.append("A bracket permanent order ID changed")
-                self.acks[int(order_id)] = perm_id
-                record = (
-                    copy(contract),
-                    copy(order),
-                    str(getattr(state, "status", "")),
-                )
-                self.orders[int(order_id)] = record
-                if self.scan is not None:
-                    self.scan[int(order_id)] = record
+                    prior_perm_id = self.acks.get(order_id, 0)
+                    if prior_perm_id > 0 and prior_perm_id != perm_id:
+                        self.errors.append("A bracket permanent order ID changed")
+                    self.acks[order_id] = perm_id
+                    self.orders[order_id] = record
 
             def openOrderEnd(self) -> None:
                 self.orders_done.set()
@@ -795,7 +806,8 @@ class IbkrPaperExecutionBroker:
                 remaining: Any,
                 *args: Any,
             ) -> None:
-                del args
+                if len(args) >= 5 and int(args[4]) != client_id:
+                    return
                 if order_id in self.orders:
                     contract, order, _ = self.orders[order_id]
                     self.orders[order_id] = (contract, order, status)
@@ -1989,23 +2001,31 @@ def _verify_bracket_snapshot(
             raise ExecutionOutcomeUnknown(
                 "Executions changed during bracket verification; check TWS"
             )
-        selected_orders = {
-            oid: record
-            for oid, record in app.scan.items()
+        selected_records = [
+            (perm_id, record)
+            for (perm_id, _client, _order_id), record in app.scan.items()
             if str(getattr(record[1], "account", "")) == snapshot.selected.account
             and int(getattr(record[0], "conId", 0)) == snapshot.selected.con_id
-        }
+        ]
+        selected_orders = dict(selected_records)
         # Existing outside reservations are not managed by this call. Compare
         # their observed safety fields, and reject new/missing orders.
         expected_existing = {
-            o.order_id: o for o in snapshot.working_orders if o.key == snapshot.selected
+            o.perm_id: o for o in snapshot.working_orders if o.key == snapshot.selected
         }
-        if set(selected_orders) != set(ids) | set(expected_existing):
+        sent_perm_ids = {app.acks.get(oid, 0) for oid in ids}
+        if (
+            len(selected_orders) != len(selected_records)
+            or any(perm_id <= 0 for perm_id in selected_orders)
+            or len(sent_perm_ids) != len(ids)
+            or sent_perm_ids & expected_existing.keys()
+            or set(selected_orders) != sent_perm_ids | expected_existing.keys()
+        ):
             raise ExecutionOutcomeUnknown(
                 "Working order set changed during bracket verification; check TWS"
             )
         for oid in ids:
-            contract, order, status = selected_orders[oid]
+            contract, order, status = selected_orders[app.acks[oid]]
             if (
                 not _same_option_identity(contract, snapshot)
                 or _bracket_order_mismatches(
@@ -2021,8 +2041,8 @@ def _verify_bracket_snapshot(
                 raise ExecutionOutcomeUnknown(
                     "App-owned bracket changed during verification; check TWS"
                 )
-        for oid, prior in expected_existing.items():
-            _, order, status = selected_orders[oid]
+        for perm_id, prior in expected_existing.items():
+            _, order, status = selected_orders[perm_id]
             if (
                 int(order.permId),
                 int(order.clientId),

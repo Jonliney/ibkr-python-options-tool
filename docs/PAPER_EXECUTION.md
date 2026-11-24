@@ -736,6 +736,11 @@ observer paused through all cancellations, fresh reads, market submission and
 the acknowledgement refresh. This avoids repeated observer reconnects between
 steps; the adapters still use bounded connections and retain every per-exit
 snapshot and writer check. Cancellations are not blindly batched or retried.
+TWS can replay error code `202` for an already-cancelled order on the next
+connection. The exit's fresh reads and final market writer tolerate that notice
+for the exact cancelled exit IDs only. Other errors and IDs that could refer
+to a current request or the new market order still block. The notice never
+substitutes for the position, execution, or open-order checks.
 
 If a read fails partway through, the UI preserves the underlying validation
 reason and reports the number of confirmed cancellations and whether market

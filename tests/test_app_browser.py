@@ -203,9 +203,10 @@ def test_contextual_feedback_fits_management_at_desktop_sizes(tmp_path):
     view = QWebEngineView()
     view.show()
     try:
-        for scope in ("review", "action", "settings"):
+        for scope in ("review", "action", "settings", "protection"):
             for width in (1120, 1500):
                 workbench._feedback = None
+                workbench._protection_change_message = ""
                 if scope == "review":
                     workbench._message = (
                         "Price update blocked: the snapshot is stale. "
@@ -216,13 +217,22 @@ def test_contextual_feedback_fits_management_at_desktop_sizes(tmp_path):
                         "Simulated price update acknowledged",
                         "Demo order state refreshed; no TWS order was sent.",
                     )
-                else:
+                elif scope == "settings":
                     workbench._completed_action = "settings"
+                else:
+                    workbench._protection_change_message = (
+                        "1 of 1 exits confirmed cancelled. "
+                        "Market sell was not submitted. "
+                        "Last verified: 1 contract held. Check current protection "
+                        "in TWS and refresh."
+                    )
                 selector = (
                     '[data-completion-feedback="settings"]'
                     if scope == "settings"
                     else '[data-order-completion="price-update"]'
                     if scope == "action"
+                    else '#selected-quantity-notice'
+                    if scope == "protection"
                     else f'[data-action-feedback="{scope}"]'
                 )
                 view.resize(width, 920)
@@ -238,8 +248,13 @@ def test_contextual_feedback_fits_management_at_desktop_sizes(tmp_path):
                               const e = document.querySelector('{selector}');
                               const r = e?.getBoundingClientRect();
                               const success = e?.hasAttribute('data-order-completion');
+                              const tabs = document.querySelector(
+                                '.journal-position-tabs');
+                              const separated = e?.id !== 'selected-quantity-notice'
+                                || r.top - tabs.getBoundingClientRect().bottom >= 12;
                               return !!r && r.width > 0 && r.x >= 0
                                 && r.right <= innerWidth && r.bottom <= innerHeight
+                                && separated
                                 && document.documentElement.scrollWidth <= innerWidth
                                 && (!success || (e.disabled
                                   && getComputedStyle(e).opacity === '1'
@@ -265,6 +280,92 @@ def test_contextual_feedback_fits_management_at_desktop_sizes(tmp_path):
         view.close()
         server.should_exit = True
         thread.join(timeout=2)
+
+
+def test_settings_add_remove_and_save_dte_ranges_in_browser(tmp_path):
+    workbench = _demo_workbench()
+    workbench.load_demo_data()
+    server, thread, port = _start_local_server(workbench.app)
+    view = QWebEngineView()
+    view.resize(1120, 720)
+    view.show()
+    loop = QEventLoop()
+    observations = []
+
+    def inspect_open(ready):
+        if not ready:
+            loop.quit()
+            return
+        view.page().runJavaScript(
+            """(() => {
+                const dialog = document.getElementById('connection_settings');
+                const add = dialog.querySelector('[data-dte-add]');
+                add.click();
+                add.click();
+                const [first, second] = dialog.querySelectorAll(
+                  '[data-dte-rows] > [data-dte-row]');
+                const focused = document.activeElement ===
+                  second.querySelector('[name="dte_min"]');
+                const inherited = first.querySelector('[name="dte_targets"]').value;
+                first.querySelector('[data-dte-remove]').click();
+                second.querySelector('[name="dte_min"]').value = '0';
+                second.querySelector('[name="dte_max"]').value = '3';
+                second.querySelector('[name="dte_targets"]').value = '35, 60';
+                second.querySelector('[name="dte_stops"]').value = '18';
+                const save = dialog.querySelector('button[type="submit"]');
+                return JSON.stringify({focused, inherited,
+                  rows: dialog.querySelector('[data-dte-rows]').children.length,
+                  fits: dialog.scrollWidth <= dialog.clientWidth,
+                  saveVisible: save.getBoundingClientRect().bottom <=
+                    dialog.getBoundingClientRect().bottom});
+            })()""",
+            save,
+        )
+
+    def save(result):
+        observations.append(result)
+
+        def submit_after_paint():
+            view.grab().save(str(tmp_path / "dte-settings-1120.png"))
+            view.page().runJavaScript(
+                "document.querySelector('#connection_settings button[type=submit]')"
+                ".click()"
+            )
+
+        QTimer.singleShot(150, submit_after_paint)
+
+    def loaded(ok):
+        if not ok or observations:
+            loop.quit()
+            return
+        wait_for_javascript(
+            view,
+            """(() => {
+                const dialog = document.getElementById('connection_settings');
+                if (dialog?.open) return true;
+                document.querySelector('button[aria-label="Settings"]')?.click();
+                return !!dialog?.open;
+            })()""",
+            inspect_open,
+        )
+
+    try:
+        view.loadFinished.connect(loaded)
+        view.setUrl(QUrl(f"http://127.0.0.1:{port}{workbench.path}"))
+        QTimer.singleShot(7000, loop.quit)
+        loop.exec()
+    finally:
+        view.close()
+        server.should_exit = True
+        thread.join(timeout=2)
+
+    assert observations and json.loads(observations[0]) == {
+        "focused": True, "inherited": "20, 40, 60, 100", "rows": 1, "fits": True,
+        "saveVisible": True,
+    }
+    assert tuple(rule.fields() for rule in workbench._dte_presets) == (
+        ("0", "3", "35, 60", "18"),
+    )
 
 
 def test_new_edit_interrupts_success_without_timer_disabling_the_next_review():

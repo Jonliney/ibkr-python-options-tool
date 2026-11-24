@@ -67,6 +67,16 @@ construct IBKR contracts or orders.
   modifies an order the journal does not prove the application owns.
 - A write is journaled before transport starts. An uncertain acknowledgement
   becomes non-retryable pending broker reconciliation or manual investigation.
+- Bracket receipts require one distinct positive API order ID and permanent ID
+  per leg. Pending bracket attempts reserve the contract against another bracket
+  with different prices until the earlier attempt is reconciled or cleared.
+- TWS manual orders can share API order ID `0`. Snapshot reads and bracket
+  verification distinguish those orders by permanent ID. Bracket reconciliation
+  checks the recorded submitting client when available and retains known layer
+  permanent IDs as identity evidence.
+- Snapshot and quote freshness use the local monotonic clock. An observation
+  must have a finite timestamp at or before that clock and within the configured
+  age limit.
 
 ## Deliberate seams
 

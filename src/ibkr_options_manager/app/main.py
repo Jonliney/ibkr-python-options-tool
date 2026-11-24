@@ -18,7 +18,14 @@ from ..execution import (
 )
 from ..portfolio import PortfolioCoordinator
 from ..snapshot import SnapshotCoordinator
-from .account_preferences import load_saved_account, save_paper_account
+from .account_preferences import (
+    load_history_collection,
+    load_layer_defaults,
+    load_saved_account,
+    save_history_collection,
+    save_layer_defaults,
+    save_paper_account,
+)
 from .demo import (
     DEMO_ACCOUNT,
     DEMO_CON_IDS,
@@ -29,6 +36,7 @@ from .demo import (
     DemoSnapshotSource,
     seed_demo_journal,
 )
+from .layer_defaults import DEFAULT_LAYER_SETTINGS
 from .view_model import PlannerViewModel
 from .web_window import StarUIPlannerWindow
 
@@ -153,6 +161,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         observe_positions=not args.demo_data,
         observer_client_id=args.observer_client_id,
         save_account=save_paper_account if not args.demo_data else None,
+        layer_defaults=(
+            DEFAULT_LAYER_SETTINGS if args.demo_data else load_layer_defaults()
+        ),
+        save_defaults=None if args.demo_data else save_layer_defaults,
+        collect_price_history=not args.demo_data and load_history_collection(),
+        save_collection=None if args.demo_data else save_history_collection,
         demo_journal_dir=demo_journal_dir,
         history_path=None
         if args.demo_data

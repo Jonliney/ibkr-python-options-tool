@@ -1,4 +1,4 @@
-from dataclasses import replace
+from dataclasses import asdict, replace
 from decimal import Decimal
 
 from starlette.testclient import TestClient
@@ -6,13 +6,131 @@ from starlette.testclient import TestClient
 from ibkr_options_manager.app.demo import DEMO_ACCOUNT
 from ibkr_options_manager.app.demo_history import seed_demo_history
 from ibkr_options_manager.app.web import StarUIWorkbench
-from ibkr_options_manager.broker.read_only import CapturedPosition
+from ibkr_options_manager.broker.read_only import (
+    CapturedContract,
+    CapturedExecution,
+    CapturedPosition,
+)
+from ibkr_options_manager.domain import ObservedExecution
 from ibkr_options_manager.journal import load_journal, summarize
-from ibkr_options_manager.trade_history import Discovery, TradeHistoryStore
-from support.workbench import _demo_workbench
+from ibkr_options_manager.trade_history import Discovery, MinuteBar, TradeHistoryStore
+from support.workbench import _demo_workbench, _trailing_scenario_workbench
 from test_trade_history import ACCOUNT, CONTRACT, NOW
 
 D = Decimal
+
+
+def test_closed_position_refresh_saves_the_sell_for_dashboard(tmp_path, monkeypatch):
+    workbench = _trailing_scenario_workbench(tmp_path, "convert")
+    baseline = workbench._view_model.latest_snapshot()
+    assert baseline is not None
+    contract = baseline.contract
+    con_id = contract.con_id
+    buy = ObservedExecution(
+        "buy.01",
+        DEMO_ACCOUNT,
+        con_id,
+        11,
+        "BOT",
+        D(1),
+        D("1.25"),
+        "20261016 14:00:00 UTC",
+        currency="USD",
+    )
+    sell = replace(
+        buy,
+        exec_id="sell.01",
+        perm_id=12,
+        side="SLD",
+        price=D("1.75"),
+        time="20261016 14:05:00 UTC",
+    )
+    workbench._demo_mode = False
+    workbench._history_path = tmp_path / "closed-history.sqlite3"
+    store = TradeHistoryStore(workbench._history_path)
+    try:
+        captured = CapturedContract(**asdict(contract))
+        store.register(
+            DEMO_ACCOUNT,
+            Discovery(
+                (captured,),
+                (CapturedExecution(**asdict(buy)),),
+                positions=(CapturedPosition(DEMO_ACCOUNT, captured, D(1), D(125)),),
+                positions_complete=True,
+            ),
+            NOW,
+        )
+        store.register(
+            DEMO_ACCOUNT, Discovery((), (), positions_complete=True), NOW + 1
+        )
+    finally:
+        store.close()
+    workbench._session_closed_positions[con_id] = next(
+        p for p in workbench._state.positions if p.con_id == con_id
+    )
+    assert summarize(workbench._journal_rows()).win_rate is None
+    monkeypatch.setattr(
+        workbench._view_model,
+        "refresh_closed_history",
+        lambda *_: replace(
+            baseline,
+            complete=False,
+            fresh=False,
+            executions_complete=True,
+            executions=(buy, sell),
+        ),
+    )
+    workbench._refresh_closed_history_locked()
+    workbench._refresh_closed_history_locked()
+    (row,) = workbench._journal_rows()
+    assert row.status == "Closed"
+    assert row.realized_pnl == D(50)
+    assert summarize((row,)).win_rate == 100
+
+
+def test_analysis_history_updates_only_the_viewed_contract():
+    workbench = _demo_workbench()
+    workbench.load_demo_data()
+    workbench._demo_mode = False
+    row = next(r for r in workbench._journal_rows() if r.analysis and r.analysis.bars)
+    client = TestClient(workbench.app)
+    response = client.post(
+        workbench.path + "action", data={"action": "open-trade", "trade_id": row.row_id}
+    )
+    assert "Price path after entry" in response.text
+    assert 'aria-label="About the price path"' not in response.text
+    assert workbench._history_collection._preferred_con_id == row.contract.con_id
+    url = workbench.path + "analysis-history"
+    params = {
+        "contract": row.contract.con_id,
+        "trade": row.row_id,
+        "version": str(hash(row)),
+    }
+    assert client.get(url, params=params).status_code == 204
+
+    newest = row.analysis.bars[-1]
+    timestamp = newest.timestamp + 60
+    store = TradeHistoryStore(workbench._history_path)
+    try:
+        store.record(
+            DEMO_ACCOUNT,
+            row.contract,
+            timestamp,
+            timestamp + 60,
+            (MinuteBar(timestamp, newest.high, newest.low, newest.close),),
+        )
+    finally:
+        store.close()
+    update = client.get(url, params=params).json()
+    assert f'data-timestamp="{timestamp}"' in update["chart"]
+    assert "Average observed bid" in update["summary"]
+    assert update["version"] != params["version"]
+    assert (
+        client.get(url, params={"contract": row.contract.con_id + 1}).status_code == 204
+    )
+    client.post(workbench.path + "action", data={"action": "show-dashboard"})
+    assert client.get(url, params=params).status_code == 204
+    assert workbench._history_collection._preferred_con_id is None
 
 
 def test_demo_data_is_idempotent_durable_and_account_scoped(tmp_path):

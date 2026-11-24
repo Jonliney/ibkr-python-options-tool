@@ -37,6 +37,8 @@ def transport(monkeypatch):
         ambiguous=False,
         mismatch=False,
         position_account=ACCOUNT,
+        exchange="SMART",
+        valid_exchanges="",
     )
 
     class Wrapper:
@@ -89,10 +91,15 @@ def transport(monkeypatch):
 
         def reqContractDetails(self, req_id, contract):
             state.calls.append(("contract", contract.conId, contract.exchange))
-            result = wire_contract(strike=101 if state.mismatch else 100)
-            self.contractDetails(req_id, SimpleNamespace(contract=result))
+            result = wire_contract(
+                strike=101 if state.mismatch else 100, exchange=state.exchange
+            )
+            details = SimpleNamespace(
+                contract=result, validExchanges=state.valid_exchanges
+            )
+            self.contractDetails(req_id, details)
             if state.ambiguous:
-                self.contractDetails(req_id, SimpleNamespace(contract=result))
+                self.contractDetails(req_id, details)
             self.contractDetailsEnd(req_id)
 
         def reqHistoricalData(
@@ -111,6 +118,7 @@ def transport(monkeypatch):
             state.calls.append(
                 ("history", end, duration, size, basis, rth, format, keep)
             )
+            state.calls.append(("history-route", contract.conId, contract.exchange))
             self.historicalData(
                 req_id, SimpleNamespace(date=str(NOW - 60), high=2, low=0, close=1.5)
             )
@@ -157,6 +165,18 @@ def test_history_requests_bid_epoch_minute_bars_and_excludes_forming_minute(tran
     assert call[1].endswith("UTC")
     assert ("cancel-history", 4) in transport.calls
     assert all(not app.isConnected() for app in transport.instances)
+
+
+@pytest.mark.parametrize(
+    "exchanges,expected", [("AMEX, SMART", "SMART"), ("AMEX", "AMEX")]
+)
+def test_history_uses_smart_only_when_advertised_for_the_verified_contract(
+    transport, exchanges, expected
+):
+    transport.exchange, transport.valid_exchanges = "AMEX", exchanges
+    contract = replace(CONTRACT, exchange="AMEX")
+    history.IbkrHistorySource().history(REQUEST, contract, NOW - 120, NOW)
+    assert ("history-route", CONTRACT.con_id, expected) in transport.calls
 
 
 @pytest.mark.parametrize("flag", ["ambiguous", "mismatch"])

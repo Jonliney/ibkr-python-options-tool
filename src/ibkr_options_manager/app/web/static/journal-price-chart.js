@@ -1,8 +1,10 @@
 (() => {
-  document.querySelectorAll('[data-interactive-price]').forEach(root => {
+  function initialize(root) {
     if (root.dataset.initialized) return;
     root.dataset.initialized = 'true';
+    const listeners = new AbortController();
     const svg = root.querySelector('svg');
+    const breakeven = svg.querySelector('[data-breakeven-gradient]');
     const points = [...svg.querySelectorAll('[data-price-point]')];
     const tooltip = root.querySelector('[data-price-tooltip]');
     const error = root.querySelector('[data-scenario-error]');
@@ -45,6 +47,10 @@
         (kind==='low' ? item.low<best.low : item.high>best.high) ? item : best);
       const mark = make('circle', {r:4, class:'journal-price-extreme',
         tabindex:0, role:'button', 'aria-label':`${kind==='low'?'Lowest':'Highest'} observed bid ${money(bar[kind])}, ${bar.date}`});
+      const difference = bar[kind] - basis;
+      if (Math.abs(difference)>Number.EPSILON*Math.max(1,basis)*8) {
+        mark.dataset.returnTone=difference>0?'journal-positive':'journal-negative';
+      }
       const title = document.createElementNS(ns,'title');
       title.textContent=mark.getAttribute('aria-label'); mark.append(title);
       const label = make('text', {class:'journal-chart-label journal-extreme-label'});
@@ -128,7 +134,10 @@
         range.setAttribute('d',`M ${[...upper,...lower].join(' L ')} Z`);
       });
       const entry=svg.querySelector('[data-entry-fraction]');
-      entry.setAttribute('x2',width-12);entry.setAttribute('y1',y(basis));entry.setAttribute('y2',y(basis));
+      const entryY=y(basis);
+      entry.setAttribute('x2',width-12);entry.setAttribute('y1',entryY);entry.setAttribute('y2',entryY);
+      breakeven.setAttribute('y2',height);
+      breakeven.querySelectorAll('stop').forEach(stop=>stop.setAttribute('offset',entryY/height));
       const exit=svg.querySelector('[data-exit-fraction]');
       if(exit){exit.setAttribute('x1',x(exit.dataset.exitFraction));exit.setAttribute('x2',x(exit.dataset.exitFraction));exit.setAttribute('y2',height-25);}
       extrema.forEach(({kind,bar,mark,label})=>{
@@ -260,7 +269,7 @@
     root.addEventListener('lostpointercapture',event=>finishDrag(event,true));
     document.addEventListener('keydown',event=>{
       if(event.key==='Escape'&&drag){const current=drag;finishDrag({pointerId:current.id},true);event.preventDefault();}
-    });
+    }, {signal:listeners.signal});
     root.addEventListener('keydown',event=>{
       const grip=event.target.closest('[data-scenario-grip]');
       if(!grip||!['ArrowUp','ArrowDown'].includes(event.key))return;
@@ -310,8 +319,68 @@
     root.addEventListener('pointermove',inspectPointer,true);root.addEventListener('mousemove',inspectPointer,true);root.addEventListener('pointerenter',inspectPointer);
     root.addEventListener('pointerleave',()=>{if(!root.contains(document.activeElement))hide();});
     root.addEventListener('focusout',event=>{if(!root.contains(event.relatedTarget))hide();});
-    document.addEventListener('pointerdown',event=>{if(!root.contains(event.target))hide();});
+    document.addEventListener('pointerdown',event=>{if(!root.contains(event.target))hide();},
+      {signal:listeners.signal});
     const observer=new ResizeObserver(render);observer.observe(svg);render();
-    window.addEventListener('pagehide',()=>observer.disconnect(),{once:true});
+    const dispose=()=>{observer.disconnect();listeners.abort();};
+    root.addEventListener('journal-price-dispose',dispose,{once:true});
+    window.addEventListener('pagehide',dispose,{once:true,signal:listeners.signal});
+  }
+
+  document.querySelectorAll('[data-interactive-price]').forEach(initialize);
+  document.querySelectorAll('[data-live-price-url]').forEach(panel => {
+    if (panel.dataset.polling) return;
+    panel.dataset.polling = 'true';
+    const requests = new AbortController();
+    let pending = false;
+    const editing = () => panel.querySelector('.is-dragging, [data-scenario-input]:focus');
+    async function refresh() {
+      if (pending || editing() || document.hidden || !panel.isConnected) return;
+      pending = true;
+      try {
+        const url = new URL(panel.dataset.livePriceUrl, window.location.href);
+        url.searchParams.set('version', panel.dataset.livePriceVersion);
+        const response = await fetch(url, {signal:requests.signal, cache:'no-store'});
+        if (response.status === 204 || !response.ok) return;
+        const update = await response.json();
+        if (requests.signal.aborted || editing() || !panel.isConnected) return;
+        const oldChart = panel.querySelector('[data-interactive-price]');
+        const active = document.activeElement;
+        const focusFields = ['data-timestamp', 'data-scenario-grip', 'data-scenario-touch', 'aria-label'];
+        const focusField = panel.contains(active) && focusFields.find(name => active.hasAttribute(name));
+        const focusValue = focusField && active.getAttribute(focusField);
+        const levels = Object.fromEntries([...panel.querySelectorAll('[data-scenario-input]')]
+          .map(input => [input.dataset.scenarioInput, input.value]));
+        oldChart?.dispatchEvent(new Event('journal-price-dispose'));
+        panel.innerHTML = update.chart;
+        panel.dataset.livePriceVersion = update.version;
+        panel.querySelectorAll('[data-scenario-input]').forEach(input => {
+          const level = levels[input.dataset.scenarioInput];
+          if (level !== undefined) input.value = level;
+        });
+        panel.querySelectorAll('[data-interactive-price]').forEach(initialize);
+        if (focusField) {
+          const candidates = [...panel.querySelectorAll(`[${focusField}][tabindex]`),
+            ...panel.querySelectorAll('button[data-scenario-grip]')];
+          const restored = candidates.find(item => item.getAttribute(focusField) === focusValue);
+          (restored || panel.querySelector('[data-price-point]'))?.focus({preventScroll:true});
+        }
+        const summary = panel.closest('.journal-position-layout')?.querySelector('.journal-analysis-sidebar');
+        if (summary && !summary.contains(document.activeElement)) {
+          const fragment = document.createElement('template');
+          fragment.innerHTML = update.summary;
+          summary.replaceChildren(...fragment.content.firstElementChild.childNodes);
+        }
+      } catch (_) {
+        // A later poll can pick up bars after a temporary local connection failure.
+      } finally {
+        pending = false;
+      }
+    }
+    const timer = window.setInterval(refresh, 10000);
+    window.addEventListener('pagehide', () => {
+      window.clearInterval(timer);
+      requests.abort();
+    }, {once:true});
   });
 })();

@@ -14,7 +14,8 @@ from tempfile import TemporaryDirectory
 from threading import Event, RLock, Thread
 from time import monotonic
 from time import time as wall_time
-from typing import Any, cast
+from typing import Any, TypedDict, cast
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from starhtml import (
@@ -33,6 +34,7 @@ from starhtml import (
     Signal,
     Span,
     Svg,
+    Template,
     star_app,
     to_xml,
 )
@@ -43,9 +45,14 @@ from starhtml.datastar import evt
 from starhtml.icons import resolver
 from starhtml.plugins import Plugin
 from starlette.requests import Request
-from starlette.responses import HTMLResponse, JSONResponse, StreamingResponse
+from starlette.responses import HTMLResponse, JSONResponse, Response, StreamingResponse
 
-from ...broker.read_only import CapturedContract, CapturedExecution, CapturedPosition
+from ...broker.read_only import (
+    CapturedContract,
+    CapturedExecution,
+    CapturedPosition,
+    PortfolioRequest,
+)
 from ...cancellation_trace import (
     current_cancellation_context,
     current_snapshot_context,
@@ -85,6 +92,15 @@ from ...redaction import redact_accounts
 from ...trade_history import Discovery, TradeHistoryStore
 from ...trailing import TrailingPlan, TrailingRequest, trailing_edit_prices
 from ..demo_history import seed_demo_history
+from ..history_collection import PriceHistoryCollection
+from ..layer_defaults import (
+    DEFAULT_LAYER_SETTINGS,
+    LayerDefaults,
+    PresetRow,
+    days_to_expiry,
+    validate_defaults,
+)
+from ..layer_defaults import parse_percentages as _parse_presets
 from ..position_observation import VerifiedPositionChanges
 from ..view_model import (
     ConnectionSettings,
@@ -100,7 +116,7 @@ from ..view_model import (
 from .components.ui.alert import Alert, AlertDescription, AlertTitle
 from .components.ui.badge import Badge
 from .components.ui.button import Button
-from .components.ui.checkbox import Checkbox
+from .components.ui.checkbox import Checkbox, CheckboxWithLabel
 from .components.ui.dialog import (
     Dialog,
     DialogClose,
@@ -124,6 +140,7 @@ from .components.ui.separator import Separator
 from .components.ui.toggle_group import ToggleGroup, ToggleGroupItem
 from .components.ui.tooltip import Tooltip, TooltipContent, TooltipTrigger
 from .journal_view import (
+    analysis_history_fragments,
     app_navigation,
     dashboard,
     entry_timing_results,
@@ -171,6 +188,10 @@ class _TrailingFillSummary:
     realized_pnl: Decimal | None
 
 
+class _QuoteOptions(TypedDict, total=False):
+    include_quote: bool
+
+
 class StarUIWorkbench:
     """Server-owned StarUI view over planning and explicitly enabled paper sends."""
 
@@ -186,6 +207,10 @@ class StarUIWorkbench:
         observe_positions: bool = False,
         observer_client_id: int = 18,
         save_account: Callable[[str], None] | None = None,
+        layer_defaults: LayerDefaults = DEFAULT_LAYER_SETTINGS,
+        save_defaults: Callable[[LayerDefaults], None] | None = None,
+        collect_price_history: bool = False,
+        save_collection: Callable[[bool], None] | None = None,
         history_path: Path | None = None,
         home_dashboard: bool = False,
     ) -> None:
@@ -201,9 +226,14 @@ class StarUIWorkbench:
             history_path = Path(self._history_temporary.name) / "history.sqlite3"
         self._history_path = history_path
         self._history_error = ""
+        self._history_collection = PriceHistoryCollection(history_path)
+        self._collect_price_history = collect_price_history and not demo_mode
+        self._save_collection = save_collection
+        self._collection_settings_error = ""
         self._main_view = "dashboard" if home_dashboard else "positions"
         self._position_view = "management"
         self._analysis_trade_id: str | None = None
+        self._analysis_live_contract: int | None = None
         self._insight_generation = 0
         self._insight_revision = 0
         self._journal_stop = Decimal(25)
@@ -285,8 +315,12 @@ class StarUIWorkbench:
         self._projection_comparison: PositionOutcome | None = None
         self._settings = ConnectionSettings(account=initial_account)
         self._save_account = save_account
-        self._target_presets = "20, 40, 60, 100"
-        self._stop_presets = "25"
+        self._target_presets = layer_defaults.targets
+        self._stop_presets = layer_defaults.stops
+        self._dte_presets = layer_defaults.ranges
+        self._save_defaults = save_defaults
+        self._layer_defaults_error = ""
+        self._layer_defaults_draft: tuple[str, str, tuple[PresetRow, ...]] | None = None
         self._last_refreshed_at = "—"
         self._notifications_enabled = False
         self._suppress_feedback = False
@@ -329,6 +363,7 @@ class StarUIWorkbench:
         route(f"/{self.session_token}/connection-status")(self._connection_status)
         route(f"/{self.session_token}/inventory-events")(self._inventory_events)
         route(f"/{self.session_token}/inventory-fragment")(self._inventory_fragment)
+        route(f"/{self.session_token}/analysis-history")(self._analysis_history)
         route(f"/{self.session_token}/action", methods=["POST"])(self._action)
         route(f"/{self.session_token}/journal-insights", methods=["POST"])(
             self._journal_insights
@@ -372,6 +407,7 @@ class StarUIWorkbench:
         with self._lock:
             self._disarm_execution_locked()
             settings = self._settings
+            self._configure_history_collection_locked()
             if not settings.account.strip().upper().startswith("DU"):
                 self._launch_connection = "failed"
                 self._launch_account_error = (
@@ -446,12 +482,34 @@ class StarUIWorkbench:
             self._order_observer = None
             self._observer = None
             self._observer_signal.set()
+        self._history_collection.close()
         if order_observer is not None:
             order_observer.stop()
         if observer is not None:
             observer.stop()
         if self._observation_thread is not None:
             self._observation_thread.join(timeout=1)
+
+    def _configure_history_collection_locked(self) -> None:
+        request = None
+        self._collection_settings_error = ""
+        settings = self._settings
+        if self._collect_price_history and not self._closed:
+            if settings.account:
+                client_id = next(
+                    client for client in (19, 20, 21)
+                    if client not in {settings.client_id, self._observer_client_id}
+                )
+                try:
+                    request = PortfolioRequest(
+                        "127.0.0.1", settings.port, client_id,
+                        settings.account, settings.timeout_seconds,
+                    )
+                except ValueError as error:
+                    self._collection_settings_error = str(error)
+            else:
+                self._collection_settings_error = "Enter a paper account to start collection."
+        self._history_collection.configure(request)
 
     async def _inventory_events(self, request: Request) -> StreamingResponse:
         async def stream() -> Any:
@@ -813,6 +871,8 @@ class StarUIWorkbench:
                 return self._page()
 
         with self._lock:
+            self._layer_defaults_error = ""
+            self._layer_defaults_draft = None
             if self._pending_order_observation and not (
                 self._armed_trailing is not None
                 and action in {"active-action-execute", "trailing-convert-confirm"}
@@ -901,6 +961,33 @@ class StarUIWorkbench:
             else:
                 self._projection_comparison = None
             if action == "refresh":
+                collect_price_history = self._collect_price_history
+                if "price_history_settings" in values and not self._demo_mode:
+                    collect_price_history = values.get("collect_price_history") == "yes"
+                is_defaults_edit = "dte_presets" in values or any(
+                    key in values for key in ("target_presets", "stop_presets")
+                )
+                defaults = LayerDefaults(
+                    self._target_presets, self._stop_presets, self._dte_presets
+                )
+                if is_defaults_edit:
+                    targets = values.get("target_presets", defaults.targets)
+                    stops = values.get("stop_presets", defaults.stops)
+                    rows = tuple(preset.fields() for preset in defaults.ranges)
+                    try:
+                        if "dte_presets" in values:
+                            rows = tuple(zip(
+                                (str(v).strip() for v in form.getlist("dte_min")),
+                                (str(v).strip() for v in form.getlist("dte_max")),
+                                (str(v) for v in form.getlist("dte_targets")),
+                                (str(v) for v in form.getlist("dte_stops")),
+                                strict=True,
+                            ))
+                        defaults = validate_defaults(targets, stops, rows)
+                    except ValueError as error:
+                        self._layer_defaults_draft = (targets, stops, rows)
+                        self._layer_defaults_error = str(error)
+                        return self._page()
                 stop_type = values.get("global_stop_type", self._default_stop_type)
                 offset = values.get(
                     "global_stop_limit_offset", self._default_stop_limit_offset
@@ -913,21 +1000,6 @@ class StarUIWorkbench:
                 ):
                     self._message = "Choose STP or STP LMT and enter an offset above zero (and below 100% for percentages)."
                     return self._page()
-                self._default_stop_type = stop_type
-                self._default_stop_limit_offset = offset
-                self._default_stop_limit_unit = unit
-                # Position choices belong to existing drafts. An empty draft
-                # must inherit the new session default for its next layer.
-                self._position_stop_config = {
-                    con_id: choice
-                    for con_id, choice in self._position_stop_config.items()
-                    if self._drafts.get(con_id)
-                }
-                self._position_changes.clear_selected_change()
-                self._target_presets = values.get(
-                    "target_presets", self._target_presets
-                )
-                self._stop_presets = values.get("stop_presets", self._stop_presets)
                 new_settings = ConnectionSettings(
                     account=values.get("account", self._settings.account)
                     .strip()
@@ -949,7 +1021,36 @@ class StarUIWorkbench:
                     except (OSError, ValueError):
                         self._message = "Could not save the account ID. Check your local settings and retry."
                         return self._page()
+                if is_defaults_edit and self._save_defaults is not None:
+                    try:
+                        self._save_defaults(defaults)
+                    except OSError:
+                        self._layer_defaults_draft = (targets, stops, rows)
+                        self._layer_defaults_error = "Could not save layer defaults. Check your local settings and retry."
+                        return self._page()
+                if collect_price_history != self._collect_price_history:
+                    if self._save_collection is not None:
+                        try:
+                            self._save_collection(collect_price_history)
+                        except OSError:
+                            self._message = "Could not save the price history setting. Check your local settings and retry."
+                            return self._page()
+                    self._collect_price_history = collect_price_history
+                self._target_presets = defaults.targets
+                self._stop_presets = defaults.stops
+                self._dte_presets = defaults.ranges
+                self._default_stop_type = stop_type
+                self._default_stop_limit_offset = offset
+                self._default_stop_limit_unit = unit
+                # An empty draft inherits the current stop type for its next layer.
+                self._position_stop_config = {
+                    con_id: choice
+                    for con_id, choice in self._position_stop_config.items()
+                    if self._drafts.get(con_id)
+                }
+                self._position_changes.clear_selected_change()
                 self._settings = new_settings
+                self._configure_history_collection_locked()
                 self._refresh_locked()
                 self._start_observer_locked()
                 self._submission_review_required = False
@@ -1141,7 +1242,9 @@ class StarUIWorkbench:
         self._refresh_closed_history_locked()
 
     def _refresh_closed_history_locked(self) -> None:
-        if self._paper_execution is None or self._state.status is not UiStatus.READY:
+        if self._state.status is not UiStatus.READY or (
+            self._demo_mode and self._paper_execution is None
+        ):
             return
         for con_id in self._session_closed_positions:
             baseline = self._session_contract_snapshots.get(con_id)
@@ -1153,9 +1256,11 @@ class StarUIWorkbench:
                 )
                 if snapshot is None:
                     continue
-                self._paper_execution.record_completed_orders(snapshot)
-                self._paper_execution.record_executions(snapshot)
-                self._paper_execution.record_market_outcomes(snapshot)
+                self._record_trade_fills_locked(snapshot)
+                if self._paper_execution is not None:
+                    self._paper_execution.record_completed_orders(snapshot)
+                    self._paper_execution.record_executions(snapshot)
+                    self._paper_execution.record_market_outcomes(snapshot)
             except ExecutionBlocked as error:
                 self._message = f"Closed history reconciliation blocked: {error}"
             except Exception:
@@ -1309,10 +1414,11 @@ class StarUIWorkbench:
         self._selected_con_id = con_id
         self._selected_closed_con_id = None
         self._position_changes.select(con_id)
+        quote_options: _QuoteOptions = {} if include_quote else {"include_quote": False}
         state = self._view_model.select_position(
             con_id,
             self._plan_form(self._drafts.get(con_id, ())),
-            **({"include_quote": False} if not include_quote else {}),
+            **quote_options,
         )
         if not preserve_invalid_draft and any(
             validation.code == "LAYER_QUANTITY_EXCEEDS_AVAILABLE"
@@ -1326,7 +1432,7 @@ class StarUIWorkbench:
             state = self._view_model.select_position(
                 con_id,
                 self._plan_form(()),
-                **({"include_quote": False} if not include_quote else {}),
+                **quote_options,
             )
         self._apply_state_locked(state)
         self._record_refresh_time_locked()
@@ -1334,48 +1440,43 @@ class StarUIWorkbench:
         snapshot = self._view_model.latest_snapshot()
         if snapshot is not None and snapshot.complete and snapshot.fresh:
             self._session_contract_snapshots[con_id] = snapshot
-            if not self._demo_mode:
-                try:
-                    contract = snapshot.contract
-                    captured = CapturedContract(
-                        contract.con_id,
-                        contract.sec_type,
-                        contract.expiry,
-                        contract.strike,
-                        contract.right,
-                        contract.multiplier,
-                        contract.currency,
-                        contract.trading_class,
-                        contract.exchange,
-                        contract.local_symbol,
-                    )
-                    fills = tuple(
-                        CapturedExecution(
-                            f.exec_id,
-                            f.account,
-                            f.con_id,
-                            f.perm_id,
-                            f.side,
-                            f.quantity,
-                            f.price,
-                            f.time,
-                            f.realized_pnl,
-                            f.currency,
-                        )
-                        for f in snapshot.executions
-                        if f.account == snapshot.selected.account and f.con_id == con_id
-                    )
-                    store = TradeHistoryStore(self._history_path)
-                    try:
-                        store.register(
-                            snapshot.selected.account,
-                            Discovery((captured,), fills),
-                            int(wall_time()),
-                        )
-                    finally:
-                        store.close()
-                except (ValueError, OSError, sqlite3.Error) as error:
-                    self._history_error = f"Fill history could not be saved: {error}"
+            self._record_trade_fills_locked(snapshot)
+
+    def _record_trade_fills_locked(self, snapshot: BrokerSnapshot) -> None:
+        if self._demo_mode or not snapshot.executions:
+            return
+        account, con_id = snapshot.selected.account, snapshot.selected.con_id
+        contract = snapshot.contract
+        captured = CapturedContract(
+            contract.con_id,
+            contract.sec_type,
+            contract.expiry,
+            contract.strike,
+            contract.right,
+            contract.multiplier,
+            contract.currency,
+            contract.trading_class,
+            contract.exchange,
+            contract.local_symbol,
+        )
+        fills = tuple(
+            CapturedExecution(
+                f.exec_id, f.account, f.con_id, f.perm_id, f.side, f.quantity,
+                f.price, f.time, f.realized_pnl, f.currency,
+            )
+            for f in snapshot.executions
+            if f.account == account and f.con_id == con_id
+        )
+        if not fills:
+            return
+        try:
+            store = TradeHistoryStore(self._history_path)
+            try:
+                store.register(account, Discovery((captured,), fills), int(wall_time()))
+            finally:
+                store.close()
+        except (ValueError, OSError, sqlite3.Error) as error:
+            self._history_error = f"Fill history could not be saved: {error}"
 
     def _plan_form(self, layers: tuple[DraftLayerForm, ...]) -> PlanForm:
         stop_type, offset, unit = self._stop_configuration()
@@ -2178,20 +2279,21 @@ class StarUIWorkbench:
             else None
         )
         try:
+            quote_options: _QuoteOptions = (
+                {"include_quote": False}
+                if self._armed_market_cancellation is not None
+                or cancellation is not None
+                or cancellations
+                or (
+                    self._armed_trailing_change is not None
+                    and self._armed_trailing_change.cancel
+                )
+                else {}
+            )
             state = self._view_model.select_position(
                 self._selected_con_id,
                 self._plan_form(self._drafts.get(self._selected_con_id, ())),
-                **(
-                    {"include_quote": False}
-                    if self._armed_market_cancellation is not None
-                    or cancellation is not None
-                    or cancellations
-                    or (
-                        self._armed_trailing_change is not None
-                        and self._armed_trailing_change.cancel
-                    )
-                    else {}
-                ),
+                **quote_options,
             )
         finally:
             current_snapshot_context.reset(trace_token)
@@ -2701,7 +2803,10 @@ class StarUIWorkbench:
             self._message = f"Cancelled row could not be removed: {error}"
 
     def _position_exit_snapshot_locked(
-        self, *, include_quote: bool = False
+        self,
+        *,
+        include_quote: bool = False,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> BrokerSnapshot:
         if self._selected_con_id is None:
             raise ExecutionBlocked("select a position before reviewing an exit")
@@ -2709,6 +2814,7 @@ class StarUIWorkbench:
             self._selected_con_id,
             self._plan_form(self._drafts.get(self._selected_con_id, ())),
             include_quote=include_quote,
+            confirmed_cancelled_order_ids=confirmed_cancelled_order_ids,
         )
         self._apply_state_locked(state)
         self._record_refresh_time_locked()
@@ -2763,6 +2869,7 @@ class StarUIWorkbench:
             return
         cancelled = 0
         total = len(plan.pairs) + int(plan.trail is not None)
+        confirmed_cancelled_order_ids: set[int] = set()
         market_attempted = False
         phase = "starting"
         run_id = uuid4().hex
@@ -2784,7 +2891,9 @@ class StarUIWorkbench:
             token = current_snapshot_context.set((run_id, phase, bracket_number))
             trace("position_exit_snapshot_start", bracket_number=bracket_number)
             try:
-                snapshot = self._position_exit_snapshot_locked()
+                snapshot = self._position_exit_snapshot_locked(
+                    confirmed_cancelled_order_ids=frozenset(confirmed_cancelled_order_ids)
+                )
                 trace(
                     "position_exit_snapshot_complete",
                     available=True,
@@ -2838,6 +2947,9 @@ class StarUIWorkbench:
                         )
                     finally:
                         current_cancellation_context.reset(cancellation_token)
+                    confirmed_cancelled_order_ids.update(
+                        (pair.target_order_id, pair.stop_order_id)
+                    )
                     cancelled += 1
                     trace("position_exit_cancel_complete", bracket_number=index + 1)
                 if plan.trail is not None:
@@ -2863,6 +2975,7 @@ class StarUIWorkbench:
                         client_id=self._settings.client_id,
                         timeout_seconds=self._settings.timeout_seconds,
                     )
+                    confirmed_cancelled_order_ids.add(plan.trail.order.order_id)
                     cancelled += 1
                     trace("position_exit_cancel_complete")
                 phase = "before_market"
@@ -2905,7 +3018,11 @@ class StarUIWorkbench:
                 f"Position exit stopped: {summary} {reason}. Check TWS and refresh."
             )
             if cancelled or market_attempted:
-                self._protection_change_message = f"{summary} Last verified: {plan.quantity} held contracts. Check current protection in TWS and refresh."
+                unit = "contract" if plan.quantity == 1 else "contracts"
+                self._protection_change_message = (
+                    f"{summary} Last verified: {plan.quantity} {unit} held. "
+                    "Check current protection in TWS and refresh."
+                )
             trace(
                 "position_exit_stopped",
                 market_attempted=market_attempted,
@@ -3602,8 +3719,6 @@ class StarUIWorkbench:
     def _save_form_locked(
         self, values: dict[str, str], *, removing_index: int | None = None
     ) -> bool:
-        self._target_presets = values.get("target_presets", self._target_presets)
-        self._stop_presets = values.get("stop_presets", self._stop_presets)
         if self._selected_con_id is None:
             return True
         if "draft_stop_type" in values:
@@ -3731,15 +3846,16 @@ class StarUIWorkbench:
             return
         if con_id is None:
             return
-        presets = self._preset_for_index(len(layers))
+        targets, stops = self._new_layer_presets()
         basis = self._state.unit_basis
         calculator = self._state.quote_calculator
-        if presets is None or basis is None or calculator is None:
+        if targets is None or stops is None or basis is None or calculator is None:
             self._message = (
                 "Enter valid comma-separated LMT and STP preset percentages first."
             )
             return
-        target, stop = presets
+        target = targets[min(len(layers), len(targets) - 1)]
+        stop = stops[min(len(layers), len(stops) - 1)]
         pending = self._pending_submissions()
         if pending:
             if any(outcome.status != "PENDING" for _entry, _index, outcome in pending):
@@ -3763,16 +3879,13 @@ class StarUIWorkbench:
                     "A pending target price is invalid; review TWS and Refresh."
                 )
                 return
-            target_presets = (
-                _parse_presets(self._target_presets, maximum=Decimal("1000")) or ()
-            )
             higher_target = _next_target_preset_above(
                 previous_targets,
                 basis=basis,
                 bands=calculator.bands,
-                presets=target_presets,
+                presets=targets,
             )
-            target = higher_target if higher_target is not None else target_presets[-1]
+            target = higher_target if higher_target is not None else targets[-1]
         try:
             prices = preview_reference_prices(basis, target, stop, calculator.bands)
         except ValueError:
@@ -3821,8 +3934,7 @@ class StarUIWorkbench:
                 "before building a draft."
             )
             return
-        targets = _parse_presets(self._target_presets, maximum=Decimal("1000"))
-        stops = _parse_presets(self._stop_presets, maximum=Decimal("100"))
+        targets, stops = self._new_layer_presets()
         basis = self._state.unit_basis
         calculator = self._state.quote_calculator
         if targets is None or stops is None or basis is None or calculator is None:
@@ -3880,25 +3992,42 @@ class StarUIWorkbench:
             )
         )
 
-    def _preset_for_index(self, index: int) -> tuple[Decimal, Decimal] | None:
-        targets = _parse_presets(self._target_presets, maximum=Decimal("1000"))
-        stops = _parse_presets(self._stop_presets, maximum=Decimal("100"))
-        if targets is None or stops is None:
-            return None
-        return targets[min(index, len(targets) - 1)], stops[min(index, len(stops) - 1)]
+    def _new_layer_presets(
+        self,
+    ) -> tuple[tuple[Decimal, ...] | None, tuple[Decimal, ...] | None]:
+        dte = None
+        if self._dte_presets:
+            snapshot = self._view_model.latest_snapshot()
+            if (
+                snapshot is not None
+                and snapshot.complete
+                and snapshot.fresh
+                and snapshot.selected.account == self._settings.account
+                and snapshot.selected.con_id == self._selected_con_id
+            ):
+                dte = days_to_expiry(snapshot.contract.expiry)
+        targets, stops = LayerDefaults(
+            self._target_presets, self._stop_presets, self._dte_presets
+        ).for_dte(dte)
+        return (
+            _parse_presets(targets, maximum=Decimal(1000)),
+            _parse_presets(stops, maximum=Decimal(100)),
+        )
+
+    def _read_journal_rows(self, *, con_id: int | None = None) -> tuple[JournalRow, ...]:
+        store = TradeHistoryStore(self._history_path, read_only=True)
+        try:
+            store.db.execute("BEGIN")
+            return load_journal(
+                store, self._settings.account, stop=self._journal_stop,
+                target=self._journal_target, con_id=con_id,
+            )
+        finally:
+            store.close()
 
     def _journal_rows(self) -> tuple[JournalRow, ...]:
         try:
-            store = TradeHistoryStore(self._history_path)
-            try:
-                return load_journal(
-                    store,
-                    self._settings.account,
-                    stop=self._journal_stop,
-                    target=self._journal_target,
-                )
-            finally:
-                store.close()
+            return self._read_journal_rows()
         except (ValueError, OSError, sqlite3.Error) as error:
             self._history_error = f"Saved history unavailable: {error}"
             return ()
@@ -3909,8 +4038,38 @@ class StarUIWorkbench:
         con_id = self._selected_closed_con_id or self._selected_con_id
         return next((r for r in rows if r.contract.con_id == con_id), None)
 
+    def _set_analysis_live_contract(self, con_id: int | None) -> None:
+        if con_id != self._analysis_live_contract:
+            self._analysis_live_contract = con_id
+            self._history_collection.prioritize(con_id)
+
+    def _analysis_history(self, request: Request) -> Response:
+        with self._lock:
+            con_id = self._analysis_live_contract
+            if (
+                con_id is None or request.query_params.get("contract") != str(con_id)
+                or request.query_params.get("trade", "") != (self._analysis_trade_id or "")
+            ):
+                return Response(status_code=204)
+            try:
+                row = self._analysis_row(self._read_journal_rows(con_id=con_id))
+            except (ValueError, OSError, sqlite3.Error):
+                return Response(status_code=503, headers={"Cache-Control": "no-store"})
+            version = str(hash(row))
+            if request.query_params.get("version") == version:
+                return Response(status_code=204, headers={"Cache-Control": "no-store"})
+            chart, summary = analysis_history_fragments(
+                row, stop=self._journal_stop, target=self._journal_target
+            )
+            return JSONResponse(
+                {"version": version, "chart": to_xml(chart), "summary": to_xml(summary)},
+                headers={"Cache-Control": "no-store"},
+            )
+
     def _page(self) -> Any:
         self._expire_confirmation_locked()
+        if self._main_view == "dashboard" or self._position_view != "analysis":
+            self._set_analysis_live_contract(None)
         state = self._state
         projection = self._projection_state()
         recovery_dialog = (
@@ -3933,6 +4092,17 @@ class StarUIWorkbench:
         elif self._position_view == "analysis":
             rows = self._journal_rows()
             analysis_row = self._analysis_row(rows)
+            con_id = analysis_row.contract.con_id if analysis_row is not None else (
+                self._selected_closed_con_id or self._selected_con_id
+            )
+            self._set_analysis_live_contract(None if self._demo_mode else con_id)
+            chart_url = None
+            if self._analysis_live_contract is not None:
+                query = urlencode({
+                    "contract": self._analysis_live_contract,
+                    "trade": self._analysis_trade_id or "",
+                })
+                chart_url = f"{self.path}analysis-history?{query}"
             analysis_content, analysis_summary = position_analysis(
                 analysis_row,
                 rows,
@@ -3940,6 +4110,7 @@ class StarUIWorkbench:
                 stop=self._journal_stop,
                 target=self._journal_target,
                 position_header=self._analysis_position_header(analysis_row),
+                chart_url=chart_url,
             )
             content = Div(
                 Div(self._inventory(), id="position-inventory"),
@@ -5025,28 +5196,25 @@ class StarUIWorkbench:
                                 ),
                                 cls="grid grid-cols-2 gap-4",
                             ),
-                            Separator(cls="my-5"),
-                            H3("Layer defaults", cls="text-sm font-semibold"),
                             Div(
-                                _field(
-                                    "LMT targets",
-                                    Input(
-                                        name="target_presets",
-                                        value=self._target_presets,
-                                    ),
+                                HTMLInput(type="hidden", name="price_history_settings", value="1"),
+                                CheckboxWithLabel(
+                                    label="Collect price history",
+                                    name="collect_price_history",
+                                    value="yes",
+                                    checked=self._collect_price_history,
+                                    signal="collect_price_history",
+                                    helper_text="Save one-minute bid prices while the desktop app is open.",
                                 ),
-                                _field(
-                                    "STP losses",
-                                    Input(
-                                        name="stop_presets", value=self._stop_presets
-                                    ),
-                                ),
-                                cls="mt-3 grid grid-cols-2 gap-4",
-                            ),
-                            P(
-                                "Comma-separated percentages. The final value repeats for later layers.",
-                                cls="mt-3 text-xs leading-5 text-muted-foreground",
-                            ),
+                                P(
+                                    self._collection_settings_error or self._history_collection.status,
+                                    role="status",
+                                    cls="mt-2 text-xs text-muted-foreground",
+                                ) if self._collect_price_history else None,
+                                cls="mt-4",
+                            ) if not self._demo_mode else None,
+                            Separator(cls="my-5"),
+                            self._layer_defaults_editor(),
                             Separator(cls="my-5"),
                             H3(
                                 "Stop order for new layers", cls="text-sm font-semibold"
@@ -5127,7 +5295,7 @@ class StarUIWorkbench:
                                     type="submit",
                                     data_busy_text="Refreshing…",
                                 ),
-                                cls="mt-6",
+                                cls="layer-settings-footer mt-6",
                             ),
                             HTMLInput(type="hidden", name="action", value="refresh"),
                             HTMLInput(type="hidden", name="feedback", value="settings"),
@@ -5136,11 +5304,59 @@ class StarUIWorkbench:
                         ),
                     ),
                     signal="connection_settings",
+                    default_open=bool(self._layer_defaults_error),
                     size="lg",
                 ),
                 delay_duration=250,
             ),
             TooltipContent("Change connection and new layer defaults"),
+        )
+
+    def _layer_defaults_editor(self) -> Any:
+        targets, stops, rows = self._layer_defaults_draft or (
+            self._target_presets,
+            self._stop_presets,
+            tuple(preset.fields() for preset in self._dte_presets),
+        )
+        return Div(
+            Div(
+                H3("Layer defaults", cls="text-sm font-semibold"),
+                Button(
+                    Icon("lucide:plus", cls="size-4", aria_hidden="true"),
+                    "Add DTE range",
+                    type="button",
+                    variant="outline",
+                    size="sm",
+                    data_dte_add=True,
+                ),
+                cls="flex items-center justify-between gap-3",
+            ),
+            H3("All DTE", cls="mt-3 text-sm font-medium"),
+            Div(
+                _field(
+                    "LMT targets (%)",
+                    Input(name="target_presets", id="all-dte-targets", value=targets, required=True),
+                    input_id="all-dte-targets",
+                ),
+                _field(
+                    "STP losses (%)",
+                    Input(name="stop_presets", id="all-dte-stops", value=stops, required=True),
+                    input_id="all-dte-stops",
+                ),
+                cls="mt-2 grid grid-cols-2 gap-4",
+            ),
+            Div(*(_dte_preset_row(row) for row in rows), data_dte_rows=True),
+            P(
+                "Ranges include both endpoints. All DTE applies when no range matches. "
+                "Separate percentages with commas. The final percentage repeats for later layers.",
+                cls="mt-3 text-xs leading-5 text-muted-foreground",
+            ),
+            P(self._layer_defaults_error, role="alert", cls="mt-2 text-sm text-destructive")
+            if self._layer_defaults_error else None,
+            HTMLInput(type="hidden", name="dte_presets", value="1"),
+            Template(_dte_preset_row(("", "", "", "")), data_dte_template=True),
+            Script(_dte_preset_editor_script()),
+            id="dte-preset-editor",
         )
 
     def _selected_quantity_notice(self) -> Any:
@@ -7657,8 +7873,6 @@ class StarUIWorkbench:
                 tabindex="-1",
                 aria_hidden="true",
             ),
-            HTMLInput(type="hidden", name="target_presets", value=self._target_presets),
-            HTMLInput(type="hidden", name="stop_presets", value=self._stop_presets),
             HTMLInput(type="hidden", name="draft_stop_type", value=stop_type),
             HTMLInput(type="hidden", name="draft_stop_limit_unit", value=unit),
             Script(_live_draft_script(self._live_draft_configuration())),
@@ -7674,7 +7888,7 @@ class StarUIWorkbench:
         locked = self._armed_execution is not None
         layers = self._current_layers()
         basis = self._state.unit_basis
-        stop_presets = _parse_presets(self._stop_presets, maximum=Decimal("100")) or ()
+        _, stop_presets = self._new_layer_presets()
         default_return = format(-stop_presets[0], "f") if stop_presets else ""
         return Div(
             Div(
@@ -9931,6 +10145,72 @@ def _trailing_preview_script(configuration: dict[str, Any] | None) -> str:
 """
 
 
+def _dte_preset_row(row: PresetRow) -> Any:
+    minimum, maximum, targets, stops = row
+    return Fieldset(
+        Label(
+            Span("From DTE", cls="text-xs text-muted-foreground"),
+            Input(name="dte_min", type="number", min=0, step=1, required=True, value=minimum),
+            cls="dte-preset-field",
+        ),
+        Label(
+            Span("Through DTE", cls="text-xs text-muted-foreground"),
+            Input(name="dte_max", type="number", min=0, step=1, required=True, value=maximum),
+            cls="dte-preset-field",
+        ),
+        Label(
+            Span("LMT targets (%)", cls="text-xs text-muted-foreground"),
+            Input(name="dte_targets", required=True, value=targets),
+            cls="dte-preset-field",
+        ),
+        Label(
+            Span("STP losses (%)", cls="text-xs text-muted-foreground"),
+            Input(name="dte_stops", required=True, value=stops),
+            cls="dte-preset-field",
+        ),
+        Button(
+            Icon("lucide:trash-2", cls="size-4", aria_hidden="true"),
+            type="button",
+            variant="outline",
+            size="icon",
+            aria_label="Remove DTE range",
+            cls="dte-preset-remove",
+            data_dte_remove=True,
+        ),
+        cls="dte-preset-row",
+        aria_label="DTE preset range",
+        data_dte_row=True,
+    )
+
+
+def _dte_preset_editor_script() -> str:
+    return """
+(() => {
+  const editor = document.getElementById('dte-preset-editor');
+  const add = editor.querySelector('[data-dte-add]');
+  const rows = editor.querySelector('[data-dte-rows]');
+  const template = editor.querySelector('[data-dte-template]');
+  add.addEventListener('click', () => {
+    const row = template.content.firstElementChild.cloneNode(true);
+    row.querySelector('[name="dte_targets"]').value =
+      editor.querySelector('[name="target_presets"]').value;
+    row.querySelector('[name="dte_stops"]').value =
+      editor.querySelector('[name="stop_presets"]').value;
+    rows.append(row);
+    row.querySelector('[name="dte_min"]').focus();
+  });
+  rows.addEventListener('click', (event) => {
+    const button = event.target.closest('[data-dte-remove]');
+    if (!button) return;
+    const row = button.closest('[data-dte-row]');
+    const neighbor = row.nextElementSibling || row.previousElementSibling;
+    row.remove();
+    (neighbor?.querySelector('[data-dte-remove]') || add).focus();
+  });
+})();
+"""
+
+
 def _global_stop_type_visual_script() -> str:
     return """
 (() => {
@@ -11400,19 +11680,6 @@ def _register_bundled_icons() -> None:
     except (OSError, json.JSONDecodeError) as exc:
         raise RuntimeError("Bundled StarUI icon assets are unavailable.") from exc
     resolver.preload("lucide", raw=raw)
-
-
-def _parse_presets(raw: str, *, maximum: Decimal) -> tuple[Decimal, ...] | None:
-    values: list[Decimal] = []
-    for value in raw.split(","):
-        try:
-            number = Decimal(value.strip())
-        except InvalidOperation:
-            return None
-        if not number.is_finite() or not Decimal("0") < number <= maximum:
-            return None
-        values.append(number)
-    return tuple(values) if values else None
 
 
 def _next_target_preset_above(

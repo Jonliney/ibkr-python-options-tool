@@ -6,7 +6,9 @@ from PySide6.QtTest import QTest
 from PySide6.QtWebEngineWidgets import QWebEngineView
 from starlette.testclient import TestClient
 
+from ibkr_options_manager.app.demo import DEMO_ACCOUNT
 from ibkr_options_manager.app.web_window import _start_local_server
+from ibkr_options_manager.trade_history import MinuteBar, TradeHistoryStore
 from support.qt import wait_for_javascript
 from support.workbench import _demo_workbench
 
@@ -354,6 +356,7 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
 def test_price_path_points_pointer_keyboard_and_resize(tmp_path):
     workbench = _demo_workbench()
     workbench.load_demo_data()
+    workbench._demo_mode = False
     row = next(
         r
         for r in workbench._journal_rows()
@@ -441,9 +444,26 @@ def test_price_path_points_pointer_keyboard_and_resize(tmp_path):
                       const fullWidth = Math.abs(box.width - rootBox.width) < 1 &&
                         Math.abs(Number(last.getAttribute('cx'))-(box.width-12)) < 1
                         && Number(points[0].getAttribute('cx')) === 12;
+                      const gradient = svg.querySelector('[data-breakeven-gradient]');
+                      const stops = [...gradient.querySelectorAll('stop')];
+                      const entryY = Number(svg.querySelector('[data-entry-fraction]')
+                        .getAttribute('y1'));
+                      const gradientHeight = Number(gradient.getAttribute('y2'));
+                      const paint = `url(#${gradient.id})`;
+                      const splitAtEntry = gradient.getAttribute('gradientUnits')
+                        === 'userSpaceOnUse' && Math.abs(gradientHeight-box.height)<1
+                        && stops.every(stop => Math.abs(
+                          Number(stop.getAttribute('offset'))*gradientHeight-entryY
+                        )<0.01)
+                        && getComputedStyle(stops[0]).stopColor === 'rgb(110, 231, 183)'
+                        && getComputedStyle(stops[1]).stopColor === 'rgb(253, 164, 175)'
+                        && svg.querySelector('[data-price-segment]')
+                          .getAttribute('stroke') === paint
+                        && svg.querySelector('[data-price-range]').getAttribute('fill')
+                          === paint;
                       return JSON.stringify({pointer, outside, corridor, dragPriority,
                         keyboard, end, values,
-                        tooltipFits, dismissed, reopened, fullWidth,
+                        tooltipFits, dismissed, reopened, fullWidth, splitAtEntry,
                         count:points.length});
                     })()""",
                     lambda result: (seen.append(json.loads(result)), loop.quit()),
@@ -479,6 +499,33 @@ def test_price_path_points_pointer_keyboard_and_resize(tmp_path):
         assert resized == [True]
         QTest.qWait(150)
         view.grab().save(str(tmp_path / "price-point-selected.png"))
+        view.page().runJavaScript("""(() => {
+          const input=document.querySelector('[data-scenario-input=stop]');
+          input.focus(); input.value='35'; input.dispatchEvent(new Event('input'));
+          input.blur();
+        })()""")
+        newest = row.analysis.bars[-1]
+        timestamp = newest.timestamp + 60
+        store = TradeHistoryStore(workbench._history_path)
+        try:
+            store.record(
+                DEMO_ACCOUNT, row.contract, timestamp, timestamp + 60,
+                (MinuteBar(timestamp, newest.high, newest.low, newest.close),),
+            )
+        finally:
+            store.close()
+        updated = []
+        update_loop = QEventLoop()
+        wait_for_javascript(
+            view,
+            f"!!document.querySelector('[data-price-point][data-timestamp=\"{timestamp}\"]')"
+            " && document.querySelector('[data-scenario-input=stop]').value === '35'",
+            lambda value: (updated.append(value), update_loop.quit()),
+            timeout=14,
+        )
+        QTimer.singleShot(15000, update_loop.quit)
+        update_loop.exec()
+        assert updated == [True]
     finally:
         view.close()
         view.deleteLater()

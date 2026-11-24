@@ -5,6 +5,7 @@ from decimal import Decimal
 import pytest
 
 from ibkr_options_manager.broker import execution as transport
+from ibkr_options_manager.domain import WorkingOrder
 from ibkr_options_manager.execution import ExecutionBlocked
 from support.brackets import _submit, _writer
 from support.orders import _plan, _snapshot
@@ -73,6 +74,81 @@ def test_incomplete_history_is_blocked_before_any_order(monkeypatch):
     with pytest.raises(ExecutionBlocked, match="execution baseline"):
         _submit(replace(snapshot, executions_complete=False))
     assert writes == []
+
+
+@pytest.mark.parametrize(
+    "overrides,reason",
+    [
+        ({"host": "192.0.2.1"}, "loopback"),
+        ({"client_id": 0}, "client_id"),
+        ({"timeout_seconds": float("inf")}, "timeout"),
+    ],
+)
+def test_writer_validates_the_actual_connection_before_loading_api(
+    monkeypatch, overrides, reason
+):
+    def unexpected_api_load():
+        pytest.fail("invalid writer endpoint reached the IBKR API")
+
+    monkeypatch.setattr(transport, "_load_ibapi", unexpected_api_load)
+    settings = dict(host="127.0.0.1", port=7497, client_id=17, timeout_seconds=1)
+    settings.update(overrides)
+    snapshot = replace(_snapshot(), executions_complete=True)
+    with pytest.raises(ExecutionBlocked, match=reason):
+        transport.IbkrPaperExecutionBroker().submit(
+            snapshot, _plan(snapshot), **settings
+        )
+
+
+def test_bracket_writer_detects_a_new_order_sharing_zero_api_id(monkeypatch):
+    snapshot = _snapshot()
+    manual = WorkingOrder(
+        201,
+        0,
+        0,
+        snapshot.selected,
+        "SELL",
+        "LMT",
+        Decimal(1),
+        "Submitted",
+        limit_price=Decimal("1.20"),
+        tif="GTC",
+    )
+    snapshot = replace(
+        snapshot,
+        executions_complete=True,
+        working_orders=(manual,),
+        position=replace(snapshot.position, quantity=Decimal(4)),
+    )
+    snapshot, writes, _ = _writer(monkeypatch, "new-manual-order", snapshot=snapshot)
+    with pytest.raises(ExecutionBlocked, match="Working order set changed"):
+        _submit(snapshot)
+    assert writes == []
+
+
+def test_bracket_writer_accounts_for_multiple_known_zero_api_ids(monkeypatch):
+    snapshot = _snapshot()
+    manual = WorkingOrder(
+        201,
+        0,
+        0,
+        snapshot.selected,
+        "SELL",
+        "LMT",
+        Decimal(1),
+        "Submitted",
+        limit_price=Decimal("1.20"),
+        tif="GTC",
+    )
+    snapshot = replace(
+        snapshot,
+        executions_complete=True,
+        working_orders=(manual, replace(manual, perm_id=202)),
+        position=replace(snapshot.position, quantity=Decimal(4)),
+    )
+    snapshot, writes, _ = _writer(monkeypatch, snapshot=snapshot)
+    assert _submit(snapshot).order_ids == (501, 500)
+    assert len(writes) == 2
 
 
 @pytest.mark.parametrize(

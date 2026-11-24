@@ -1,5 +1,11 @@
 # Manual paper-TWS acceptance suite
 
+Use the [full manual QA checklist](MANUAL_QA_CHECKLIST.md) as the master
+end-user sign-off record. It adds screen-by-screen desktop, Dashboard, Analysis,
+settings, history and accessibility checks, plus a completion ledger for every
+case in this execution runbook. Each independent variant needs its own observed
+result and evidence; creating either document does not mark a test passed.
+
 Prepared 2026-10-16 against the current source tree. This is an executable
 acceptance runbook, not a record of tests already passed. No orders were placed
 while preparing it. Record the Git commit and any local changes for each run.

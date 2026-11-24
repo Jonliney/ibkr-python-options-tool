@@ -80,9 +80,10 @@ def load_journal(
     *,
     stop: Decimal = Decimal(25),
     target: Decimal = Decimal(20),
+    con_id: int | None = None,
 ) -> tuple[JournalRow, ...]:
     rows: list[JournalRow] = []
-    for contract, _cursor in store.tracked(account):
+    for contract, _cursor in store.tracked(account, con_id=con_id):
         observations = tuple(
             PositionObservation(int(ts), Decimal(qty), Decimal(cost))
             for ts, qty, cost in store.db.execute(

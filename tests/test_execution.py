@@ -1136,7 +1136,7 @@ def test_pending_submission_details_survive_restart_and_become_reconciled(
     assert plan.fingerprint is not None
     path = tmp_path / "journal.json"
     journal = ExecutionJournal(path)
-    journal.begin(snapshot, plan)
+    journal.begin(snapshot, plan, submission_client_id=17)
     journal.record_submission(
         plan.fingerprint, order_ids=(101, 102), perm_ids=(201, 202)
     )
@@ -1147,6 +1147,7 @@ def test_pending_submission_details_survive_restart_and_become_reconciled(
     )
     assert len(entries) == 1
     assert entries[0].state == "SUBMITTED"
+    assert entries[0].submission_client_id == 17
     assert entries[0].layers[0].quantity == 2
     assert entries[0].layers[0].target_price == format(
         plan.pairs[0].target.rounded_price, "f"
@@ -1168,6 +1169,30 @@ def test_pending_submission_details_survive_restart_and_become_reconciled(
         tif="GTC",
     )
     stop = replace(target, perm_id=202, order_id=102, order_type="STP")
+    assert (
+        reopened.reconcile_snapshot(
+            replace(snapshot, working_orders=(replace(target, perm_id=301), stop))
+        )
+        == ()
+    )
+    assert (
+        reopened.reconcile_snapshot(
+            replace(snapshot, working_orders=(target, stop), fresh=False)
+        )
+        == ()
+    )
+    assert (
+        reopened.reconcile_snapshot(
+            replace(
+                snapshot,
+                working_orders=(
+                    replace(target, client_id=18),
+                    replace(stop, client_id=18),
+                ),
+            )
+        )
+        == ()
+    )
     reconciled = reopened.reconcile_snapshot(
         replace(snapshot, working_orders=(target, stop))
     )

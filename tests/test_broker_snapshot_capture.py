@@ -64,6 +64,31 @@ def test_capture_ignores_outside_rth_notice_but_retains_order_rejection():
     assert any("code=109" in error for error in app.errors)
 
 
+def test_post_cancel_capture_accepts_only_matching_cancellation_replays():
+    class Wrapper:
+        pass
+
+    class Client:
+        def __init__(self, wrapper):
+            self.wrapper = wrapper
+
+    imports = _IbapiImports(Client, Wrapper, object, object)
+    app = _build_capture_app(imports)
+    app.confirmed_cancelled_order_ids = frozenset({139, app.config_request_id})
+    app.error(139, 202, "Order Canceled - reason:")
+    assert app.errors == []
+    app.error(140, 202, "Order Canceled - reason:")
+    app.error(139, 109, "TWS price precaution")
+    app.error(app.config_request_id, 202, "Order Canceled - reason:")
+    assert len(app.errors) == 3
+    assert "reqId=140 code=202" in app.errors[0]
+    assert "reqId=139 code=109" in app.errors[1]
+
+    ordinary_capture = _build_capture_app(imports)
+    ordinary_capture.error(139, 202, "Order Canceled - reason:")
+    assert len(ordinary_capture.errors) == 1
+
+
 def test_execution_capture_waits_for_matching_pnl_report() -> None:
     executions_done = Event()
     executions_done.set()
@@ -107,10 +132,10 @@ def test_tws_report_captures_raw_pnl_including_zero() -> None:
 
 def test_capture_prefers_client_bound_order_over_nonbinding_all_order_view() -> None:
     app = SimpleNamespace(
-        all_order_drafts={0: _order(order_id=0)},
-        all_order_statuses={0: ("Submitted", Decimal("2"))},
-        client_order_drafts={101: _order(order_id=101)},
-        client_order_statuses={101: ("Submitted", Decimal("2"))},
+        all_order_drafts={(201, 0, 0): _order(order_id=0)},
+        all_order_statuses={(201, 0, 0): ("Submitted", Decimal("2"))},
+        client_order_drafts={(201, 0, 0): _order(order_id=101)},
+        client_order_statuses={(201, 0, 0): ("Submitted", Decimal("2"))},
         events={"quote": Event()},
         quote_values={},
         market_data_type="UNKNOWN",
@@ -131,6 +156,35 @@ def test_capture_prefers_client_bound_order_over_nonbinding_all_order_view() -> 
     assert len(capture.orders) == 1
     assert capture.orders[0].perm_id == 201
     assert capture.orders[0].order_id == 101
+
+
+def test_manual_orders_with_zero_api_id_keep_their_own_status_and_quantity():
+    class Wrapper:
+        pass
+
+    class Client:
+        def __init__(self, wrapper):
+            self.wrapper = wrapper
+
+    app = _build_capture_app(_IbapiImports(Client, Wrapper, object, object))
+    app.open_order_source = "all"
+    contract = SimpleNamespace(conId=917_864_414)
+    for perm_id, quantity in [(201, 2), (202, 3)]:
+        order = SimpleNamespace(
+            permId=perm_id,
+            clientId=0,
+            account="DU1234567",
+            action="SELL",
+            orderType="LMT",
+            tif="GTC",
+        )
+        app.openOrder(0, contract, order, None)
+        app.orderStatus(0, "Submitted", 0, quantity, 0, perm_id, 0, 0, 0, "", 0)
+    capture = _capture(app, epoch=1, connected=True)
+    assert {order.perm_id: order.remaining for order in capture.orders} == {
+        201: Decimal(2),
+        202: Decimal(3),
+    }
 
 
 def test_capture_reports_completed_orders_and_latest_corrected_execution() -> None:

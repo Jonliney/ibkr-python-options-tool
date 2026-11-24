@@ -7,16 +7,19 @@ from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from starhtml import (
     H2,
     Circle,
+    Defs,
     Details,
     Div,
     Form,
     Icon,
     Input,
     Line,
+    LinearGradient,
     Option,
     P,
     Polyline,
@@ -24,6 +27,7 @@ from starhtml import (
     Script,
     Select,
     Span,
+    Stop,
     Summary,
     Svg,
     SvgPath,
@@ -941,16 +945,23 @@ def _history_table(rows: tuple[JournalRow, ...], path: str) -> Any:
 
 
 def _price_chart(
-    row: JournalRow, *, stop: Decimal | None = None, target: Decimal | None = None
+    row: JournalRow | None, *, stop: Decimal | None = None, target: Decimal | None = None,
+    include_script: bool = True,
 ) -> Any:
     if (
-        row.analysis is None
+        row is None
+        or row.analysis is None
         or not row.analysis.bars
         or row.entry_price is None
         or row.entry_price <= 0
     ):
         return Div(
-            P("Price history is not available for this entry.", cls="journal-muted"),
+            P(
+                "No saved entry is available for this position yet."
+                if row is None else "Price history is not available for this entry.",
+                cls="journal-muted",
+            ),
+            Script(_price_chart_script()) if include_script else None,
             cls="journal-chart-empty",
         )
     bars = row.analysis.bars
@@ -968,6 +979,10 @@ def _price_chart(
     def y(value: Decimal) -> float:
         return float(208 - (value - low) / spread * 176)
 
+    gradient_id = f"journal-price-tone-{uuid4().hex}"
+    gradient_paint = f"url(#{gradient_id})"
+    entry_y = y(row.entry_price)
+    entry_offset = entry_y / 240
     segments = [[bars[0]]]
     for bar in bars[1:]:
         if bar.timestamp - segments[-1][-1].timestamp != 60:
@@ -983,7 +998,7 @@ def _price_chart(
             "M " + " L ".join(f"{xx:.1f} {yy:.1f}" for xx, yy in upper + lower) + " Z"
         )
         ranges.append(
-            SvgPath(d=area, cls="journal-price-range", data_price_range=index)
+            SvgPath(d=area, fill=gradient_paint, cls="journal-price-range", data_price_range=index)
         )
         closes.append(
             Polyline(
@@ -991,6 +1006,7 @@ def _price_chart(
                     f"{x(b.timestamp):.1f},{y(b.close):.1f}" for b in segment
                 ),
                 fill="none",
+                stroke=gradient_paint,
                 cls="journal-price-line",
                 data_price_segment=index,
             )
@@ -1030,6 +1046,16 @@ def _price_chart(
     return Div(
         Svg(
             Title("Observed minute bid range and closes, including prices after exit"),
+            Defs(
+                LinearGradient(
+                    Stop(offset=entry_offset, cls="journal-price-above"),
+                    Stop(offset=entry_offset, cls="journal-price-below"),
+                    id=gradient_id,
+                    gradientUnits="userSpaceOnUse",
+                    x1=0, x2=0, y1=0, y2=240,
+                    data_breakeven_gradient=True,
+                )
+            ),
             Rect(
                 x=0,
                 y=0,
@@ -1042,8 +1068,8 @@ def _price_chart(
             Line(
                 x1=12,
                 x2=758,
-                y1=y(row.entry_price),
-                y2=y(row.entry_price),
+                y1=entry_y,
+                y2=entry_y,
                 cls="journal-zero-line",
                 data_entry_fraction=str((row.entry_price - low) / spread),
             ),
@@ -1132,7 +1158,7 @@ def _price_chart(
             hidden=True,
             cls="journal-scenario-error",
         ),
-        Script(_price_chart_script()),
+        Script(_price_chart_script()) if include_script else None,
         cls="journal-interactive-price",
         data_interactive_price=True,
         data_scenario_entry=str(row.entry_price),
@@ -1178,6 +1204,7 @@ def _analysis_sidebar(row: JournalRow | None) -> Any:
                 _metric(
                     "Average entry price",
                     money(row.entry_price, c),
+                    f"Average observed bid {money(analysis.average if analysis else None, c)}",
                     unavailable=row.entry_price is None,
                     help_text="Quantity-weighted average of buy fills for this trade. See Trade fills for entry dates and times.",
                 ),
@@ -1227,6 +1254,12 @@ def _analysis_sidebar(row: JournalRow | None) -> Any:
     )
 
 
+def analysis_history_fragments(
+    row: JournalRow | None, *, stop: Decimal, target: Decimal
+) -> tuple[Any, Any]:
+    return _price_chart(row, stop=stop, target=target, include_script=False), _analysis_sidebar(row)
+
+
 def position_analysis(
     row: JournalRow | None,
     rows: tuple[JournalRow, ...],
@@ -1235,19 +1268,21 @@ def position_analysis(
     stop: Decimal,
     target: Decimal,
     position_header: Any,
+    chart_url: str | None = None,
 ) -> tuple[Any, Any]:
+    chart = Div(
+        _price_chart(row, stop=stop, target=target),
+        data_live_price_url=chart_url,
+        data_live_price_version=str(hash(row)) if chart_url else None,
+    )
     if row is None:
         center = Div(
             position_header,
             position_tabs(path, "analysis"),
-            P(
-                "No saved entry is available for this position yet.",
-                cls="journal-muted",
-            ),
+            chart,
             cls="journal-analysis",
         )
         return center, _analysis_sidebar(None)
-    analysis = row.analysis
     related = tuple(r for r in rows if r.contract.con_id == row.contract.con_id)
 
     center = Div(
@@ -1275,24 +1310,8 @@ def position_analysis(
         )
         if len(related) > 1
         else None,
-        Div(
-            H2("Price path after entry"),
-            _metric_help(
-                "the price path",
-                P(
-                    f"Average observed bid: {money(analysis.average if analysis else None, row.contract.currency)}"
-                ),
-                P("Arithmetic mean of observed minute closing bids."),
-                P(
-                    "Stop and target are hypothetical levels. Dragging or editing them changes this chart only."
-                ),
-                P(
-                    "Touch markers show each level's first observed minute independently, not confirmed fills."
-                ),
-            ),
-            cls="journal-section-heading",
-        ),
-        _price_chart(row, stop=stop, target=target),
+        Div(H2("Price path after entry"), cls="journal-section-heading"),
+        chart,
         P(row.warning, cls="journal-warning") if row.warning else None,
         Div(H2("Trade fills"), _fill_table(row), cls="journal-fill-section"),
         cls="journal-analysis",

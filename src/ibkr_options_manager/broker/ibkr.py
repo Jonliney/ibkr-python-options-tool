@@ -67,6 +67,13 @@ class _OrderDraft:
     limit_offset: Decimal | None = None
 
 
+type _OrderIdentity = tuple[int, int, int]
+
+
+def _order_identity(perm_id: int, client_id: int, order_id: int) -> _OrderIdentity:
+    return (perm_id, 0, 0) if perm_id > 0 else (0, client_id, order_id)
+
+
 _QUOTE_STREAM_WAIT_SECONDS = 1.5
 _QUOTE_SIDE_GRACE_SECONDS = 0.4
 
@@ -84,6 +91,8 @@ class IbkrSnapshotBroker:
         imports = _load_ibapi()
         self._connection_epoch += 1
         app = _build_capture_app(imports)
+        if isinstance(request, SnapshotRequest):
+            app.confirmed_cancelled_order_ids = request.confirmed_cancelled_order_ids
         deadline = monotonic() + request.timeout_seconds
         reader: Thread | None = None
 
@@ -279,10 +288,11 @@ def _build_capture_app(imports: _IbapiImports) -> Any:
             self.managed_accounts: tuple[str, ...] = ()
             self.positions: list[CapturedPosition] = []
             self.open_order_source = ""
-            self.client_order_drafts: dict[int, _OrderDraft] = {}
-            self.client_order_statuses: dict[int, tuple[str, Decimal]] = {}
-            self.all_order_drafts: dict[int, _OrderDraft] = {}
-            self.all_order_statuses: dict[int, tuple[str, Decimal]] = {}
+            self.confirmed_cancelled_order_ids: frozenset[int] = frozenset()
+            self.client_order_drafts: dict[_OrderIdentity, _OrderDraft] = {}
+            self.client_order_statuses: dict[_OrderIdentity, tuple[str, Decimal]] = {}
+            self.all_order_drafts: dict[_OrderIdentity, _OrderDraft] = {}
+            self.all_order_statuses: dict[_OrderIdentity, tuple[str, Decimal]] = {}
             self.contract_details: list[CapturedContract] = []
             self.contract_details_raw: list[Any] = []
             self.quote_values: dict[str, Decimal] = {}
@@ -364,23 +374,28 @@ def _build_capture_app(imports: _IbapiImports) -> Any:
                 if str(getattr(order, "orderType", "")) == "TRAIL LIMIT"
                 else None,
             )
+            if draft.perm_id <= 0 and draft.order_id <= 0:
+                self.errors.append("TWS returned an order without a usable identity")
+                return
+            key = _order_identity(draft.perm_id, draft.client_id, draft.order_id)
             if self.open_order_source == "client":
-                self.client_order_drafts[int(orderId)] = draft
+                self.client_order_drafts[key] = draft
             elif self.open_order_source == "all":
-                self.all_order_drafts[int(orderId)] = draft
+                self.all_order_drafts[key] = draft
 
         def orderStatus(self, orderId: int, *args: Any) -> None:
-            if len(args) < 3:
+            if len(args) < 8:
                 self.errors.append(
                     f"order {orderId} returned an incomplete status callback"
                 )
                 return
             status = str(args[0])
             remaining = _decimal(args[2])
+            key = _order_identity(int(args[4]), int(args[7]), int(orderId))
             if self.open_order_source == "client":
-                self.client_order_statuses[int(orderId)] = (status, remaining)
+                self.client_order_statuses[key] = (status, remaining)
             elif self.open_order_source == "all":
-                self.all_order_statuses[int(orderId)] = (status, remaining)
+                self.all_order_statuses[key] = (status, remaining)
 
         def openOrderEnd(self) -> None:
             if self.open_order_source == "client":
@@ -514,6 +529,20 @@ def _build_capture_app(imports: _IbapiImports) -> Any:
 
         def error(self, reqId: int, *args: Any) -> None:
             code, message = _parse_error_arguments(args)
+            if (
+                code == 202
+                and reqId > 0
+                and reqId in self.confirmed_cancelled_order_ids
+                and reqId not in {
+                    self.config_request_id,
+                    self.contract_request_id,
+                    self.quote_request_id,
+                    self.execution_request_id,
+                    self.requested_market_rule_id,
+                }
+            ):
+                # The current exit workflow already confirmed this exact order.
+                return
             if code not in _INFORMATIONAL_ERROR_CODES:
                 target = (
                     self.execution_history_errors
@@ -625,9 +654,9 @@ def _capture(app: Any, epoch: int, *, connected: bool) -> BrokerCapture:
         (app.all_order_drafts, app.all_order_statuses),
         (app.client_order_drafts, app.client_order_statuses),
     ):
-        for order_id, draft in sorted(drafts.items()):
+        for key, draft in sorted(drafts.items()):
             status, remaining = statuses.get(
-                order_id, ("MISSING_STATUS", Decimal("NaN"))
+                key, ("MISSING_STATUS", Decimal("NaN"))
             )
             captured = CapturedOrder(
                 perm_id=draft.perm_id,

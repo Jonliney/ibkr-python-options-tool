@@ -1,3 +1,4 @@
+import json
 from dataclasses import replace
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -7,6 +8,7 @@ import pytest
 from ibkr_options_manager.broker.read_only import (
     CapturedContract,
     CapturedExecution,
+    CapturedPosition,
     PortfolioRequest,
 )
 from ibkr_options_manager.trade_history import (
@@ -104,6 +106,22 @@ def test_closed_positions_remain_tracked(store):
     assert source.calls[-1][0] == CONTRACT.con_id
 
 
+def test_viewed_closed_contract_gets_recent_prices_before_the_backlog(store):
+    recent = replace(CONTRACT, con_id=CONTRACT.con_id + 1)
+    store.register(ACCOUNT, Discovery((CONTRACT, recent), ()), NOW - 86400)
+    source = Source()
+    source.discovery = Discovery((), (), positions_complete=True)
+    TradeHistoryCollector(store, source).collect(
+        REQUEST, NOW, preferred_con_id=recent.con_id
+    )
+    assert source.calls[0] == (recent.con_id, NOW - 86400, NOW)
+    assert {con_id for con_id, _start, _end in source.calls} == {
+        CONTRACT.con_id,
+        recent.con_id,
+    }
+    assert rows(store, "bars")
+
+
 def test_failure_preserves_cursor_and_reconnect_retries(store):
     source = Source()
     source.fail = True
@@ -178,6 +196,23 @@ def test_execution_conflict_rolls_back_entire_registration(store):
     assert len(rows(store, "contracts")) == 1
 
 
+@pytest.mark.parametrize("enriched_first", [True, False])
+def test_collector_and_desktop_share_fills_without_losing_commission_evidence(
+    store, enriched_first
+):
+    basic = replace(FILL, quantity=D("2.0"), currency="")
+    enriched = replace(FILL, realized_pnl=D("20"))
+    observations = (enriched, basic) if enriched_first else (basic, enriched)
+    for fill in observations:
+        store.register(ACCOUNT, Discovery((CONTRACT,), (fill,)), NOW)
+    (saved,) = rows(store, "fills")
+    evidence = json.loads(saved[-1])
+    assert evidence["realized_pnl"] == "20" and evidence["currency"] == "USD"
+    with pytest.raises(ValueError, match="conflicting evidence"):
+        conflict = replace(enriched, realized_pnl=D("25"))
+        store.register(ACCOUNT, Discovery((CONTRACT,), (conflict,)), NOW)
+
+
 def test_partial_fills_and_corrections_are_individual_evidence(store):
     fills = (
         FILL,
@@ -196,6 +231,30 @@ def test_cross_account_fill_is_rejected_before_any_write(store):
             ACCOUNT, Discovery((CONTRACT,), (replace(FILL, account="DU9999999"),)), NOW
         )
     assert not rows(store, "contracts")
+
+
+@pytest.mark.parametrize("conflict", ["identity", "duplicate"])
+def test_conflicting_position_evidence_cannot_update_history(store, conflict):
+    position = CapturedPosition(ACCOUNT, CONTRACT, D(2), D(125))
+    conflicting = (
+        replace(position, contract=replace(CONTRACT, right="P"))
+        if conflict == "identity"
+        else replace(position, quantity=D(3))
+    )
+    positions = (conflicting,) if conflict == "identity" else (position, conflicting)
+    with pytest.raises(ValueError, match="position evidence"):
+        store.register(ACCOUNT, Discovery((CONTRACT,), (), positions=positions), NOW)
+    assert not rows(store, "portfolio_state")
+
+
+def test_older_partial_discovery_cannot_reopen_a_closed_position(store):
+    position = CapturedPosition(ACCOUNT, CONTRACT, D(2), D(125))
+    store.register(ACCOUNT, Discovery((CONTRACT,), (), positions=(position,)), NOW)
+    store.register(ACCOUNT, Discovery((), (), positions_complete=True), NOW + 60)
+    older = Discovery((CONTRACT,), (), positions=(position,), positions_complete=False)
+    with pytest.raises(ValueError, match="predates saved state"):
+        store.register(ACCOUNT, older, NOW + 30)
+    assert rows(store, "portfolio_state")[0][-1] == NOW + 60
 
 
 @pytest.mark.parametrize(

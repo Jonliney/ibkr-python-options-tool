@@ -1258,12 +1258,16 @@ def test_position_exit_stops_if_position_changes_after_trail_cancellation(
     client.post(workbench.path + "action", data={"action": "active-action-execute"})
     assert workbench._active_action_verified
     original = workbench._position_exit_snapshot_locked
+    trail_order_id = workbench._trailing_entries()[0].order_ids[0]
     reads = 0
 
-    def capture():
+    def capture(*, confirmed_cancelled_order_ids):
         nonlocal reads
-        snapshot = original()
         reads += 1
+        assert confirmed_cancelled_order_ids == (
+            frozenset() if reads == 1 else frozenset({trail_order_id})
+        )
+        snapshot = original(confirmed_cancelled_order_ids=confirmed_cancelled_order_ids)
         return (
             replace(
                 snapshot, position=replace(snapshot.position, quantity=Decimal("2"))

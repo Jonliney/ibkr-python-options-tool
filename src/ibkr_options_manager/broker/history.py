@@ -51,7 +51,7 @@ class IbkrHistorySource:
                 key=lambda item: (item[0] not in app.positions, item[0]),
             ):
                 try:
-                    resolved = _resolve(app, observed, request.timeout_seconds)
+                    resolved, _ = _resolve(app, observed, request.timeout_seconds)
                 except (ValueError, RuntimeError) as error:
                     errors.append(f"contract {con_id}: {error}")
                     # Never reuse a response channel after timeout or broker error.
@@ -82,11 +82,11 @@ class IbkrHistorySource:
         if end - start > 86400 or start >= end:
             raise ValueError("history requests must span at most one day")
         with _session(request) as app:
-            verified = _resolve(app, contract, request.timeout_seconds)
+            verified, exchanges = _resolve(app, contract, request.timeout_seconds)
             query = app.imports.Contract()
             query.conId = verified.con_id
             query.secType = "OPT"
-            query.exchange = verified.exchange
+            query.exchange = "SMART" if "SMART" in exchanges else verified.exchange
             query.currency = verified.currency
             app.reqHistoricalData(
                 4,
@@ -107,7 +107,9 @@ class IbkrHistorySource:
                 app.cancelHistoricalData(4)
 
 
-def _resolve(app: Any, expected: CapturedContract, timeout: float) -> CapturedContract:
+def _resolve(
+    app: Any, expected: CapturedContract, timeout: float
+) -> tuple[CapturedContract, tuple[str, ...]]:
     # Position callbacks can omit exchange; SMART resolves the exact conId.
     expected = replace(expected, exchange=expected.exchange or "SMART")
     validate_contract(expected)
@@ -122,11 +124,11 @@ def _resolve(app: Any, expected: CapturedContract, timeout: float) -> CapturedCo
     _wait(app, "details", timeout)
     if len(app.details) != 1:
         raise ValueError("option contract resolution was missing or ambiguous")
-    result: CapturedContract = app.details[0]
+    result, exchanges = app.details[0]
     validate_contract(result)
     if contract_identity(result) != contract_identity(expected):
         raise ValueError("option contract identity mismatch")
-    return result
+    return result, exchanges
 
 
 def _wait(app: Any, name: str, timeout: float) -> None:
@@ -189,7 +191,7 @@ def _build_app(account: str) -> Any:
             self.position_evidence: list[CapturedPosition] = []
             self.fill_contracts: dict[int, CapturedContract] = {}
             self.fills: list[CapturedExecution] = []
-            self.details: list[CapturedContract] = []
+            self.details: list[tuple[CapturedContract, tuple[str, ...]]] = []
             self.bars: list[MinuteBar] = []
 
         def nextValidId(self, orderId: int) -> None:
@@ -250,7 +252,16 @@ def _build_app(account: str) -> Any:
 
         def contractDetails(self, reqId: int, contractDetails: Any) -> None:
             if reqId == 3:
-                self.details.append(_capture_contract(contractDetails.contract))
+                exchanges = tuple(
+                    item.strip()
+                    for item in str(
+                        getattr(contractDetails, "validExchanges", "")
+                    ).split(",")
+                    if item.strip()
+                )
+                self.details.append(
+                    (_capture_contract(contractDetails.contract), exchanges)
+                )
 
         def contractDetailsEnd(self, reqId: int) -> None:
             if reqId == 3:

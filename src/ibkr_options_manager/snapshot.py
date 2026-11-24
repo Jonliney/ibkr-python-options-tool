@@ -40,6 +40,16 @@ class SnapshotResult:
     errors: tuple[str, ...]
 
 
+def observation_is_fresh(
+    observed_at: Decimal, now: Decimal, max_age_seconds: Decimal
+) -> bool:
+    return (
+        observed_at.is_finite()
+        and now.is_finite()
+        and 0 <= now - observed_at <= max_age_seconds
+    )
+
+
 class SnapshotCoordinator:
     """Publishes only complete coherent captures from a read-only adapter."""
 
@@ -50,8 +60,8 @@ class SnapshotCoordinator:
         max_age_seconds: Decimal,
         clock: Callable[[], Decimal],
     ) -> None:
-        if max_age_seconds <= 0:
-            raise ValueError("max_age_seconds must be positive")
+        if not max_age_seconds.is_finite() or max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be positive and finite")
         self._broker = broker
         self._max_age_seconds = max_age_seconds
         self._clock = clock
@@ -79,7 +89,9 @@ class SnapshotCoordinator:
             )
             or not capture.completed_orders_complete
             or not capture.executions_complete
-            or self._clock() - capture.captured_at > self._max_age_seconds
+            or not observation_is_fresh(
+                capture.captured_at, self._clock(), self._max_age_seconds
+            )
             or len(
                 [
                     contract
@@ -100,7 +112,9 @@ class SnapshotCoordinator:
         capture = self._closed_captures.get((account, con_id))
         if (
             capture is None
-            or self._clock() - capture.captured_at > self._max_age_seconds
+            or not observation_is_fresh(
+                capture.captured_at, self._clock(), self._max_age_seconds
+            )
         ):
             return None
         orders = tuple(
@@ -117,7 +131,9 @@ class SnapshotCoordinator:
         snapshot = self._current.snapshot
         if snapshot is None:
             return self._current
-        if self._clock() - snapshot.captured_at > self._max_age_seconds:
+        if not observation_is_fresh(
+            snapshot.captured_at, self._clock(), self._max_age_seconds
+        ):
             self._current = SnapshotResult(
                 SnapshotStatus.STALE,
                 None,
@@ -148,6 +164,10 @@ def _publish(
     )
     if errors:
         return SnapshotResult(SnapshotStatus.BLOCKED, None, tuple(errors))
+    if not observation_is_fresh(capture.captured_at, now, max_age_seconds):
+        return SnapshotResult(
+            SnapshotStatus.STALE, None, ("snapshot exceeded its freshness limit",)
+        )
 
     positions = [
         position
@@ -213,7 +233,7 @@ def _publish(
         localhost_only=capture.localhost_only is True,
         paper_account_verified=request.expected_account in capture.managed_accounts,
         complete=True,
-        fresh=now - capture.captured_at <= max_age_seconds,
+        fresh=True,
         connection_epoch=capture.connection_epoch,
         errors=capture.errors,
         contract=verified_contract,
@@ -271,7 +291,7 @@ def _publish(
                 else "NOT_REQUESTED"
             ),
             fresh=(
-                now - quote.observed_at <= max_age_seconds
+                observation_is_fresh(quote.observed_at, now, max_age_seconds)
                 if request.include_quote and quote is not None
                 else False
             ),

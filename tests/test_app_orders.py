@@ -2984,7 +2984,9 @@ def test_demo_stop_limit_draft_reviews_and_journals_the_paper_pair(tmp_path) -> 
     assert pair.stop.limit_price < pair.stop.rounded_price
     assert f'data-reviewed-limit-price="{pair.stop.limit_price}"' in armed.text
     assert "Your stop may not sell the option" not in armed.text
-    assert "you may still own the option and lose more than shown above" not in armed.text
+    assert (
+        "you may still own the option and lose more than shown above" not in armed.text
+    )
     assert "Confirm (" in armed.text
 
     submitted = client.post(
@@ -3950,6 +3952,10 @@ def test_multi_bracket_exit_keeps_lease_and_reports_partial_failure(
             result = original_capture(request)
             if isinstance(request, SnapshotRequest):
                 reads += 1
+                if exit_kind == "market" and reads <= 4:
+                    assert getattr(request, "confirmed_cancelled_order_ids", ()) == (
+                        frozenset(entry.order_ids[: 2 * (reads - 1)])
+                    )
                 if (failure == "snapshot" and reads == 3) or (
                     failure == "final-snapshot" and reads == 4
                 ):

@@ -118,6 +118,49 @@ def test_receipt_storage_failure_keeps_intent_and_blocks_restart_retry(
     assert new_calls == []
 
 
+@pytest.mark.parametrize(
+    "order_ids,perm_ids",
+    [
+        ((101,), (201,)),
+        ((101, 101), (201, 202)),
+        ((101, 102), (201, -202)),
+        ((101, 102), (201, 201)),
+        ((0, 102), (201, 202)),
+    ],
+)
+def test_invalid_bracket_acknowledgement_is_unknown(tmp_path, order_ids, perm_ids):
+    journal = ExecutionJournal(tmp_path / "orders.json")
+    sender = PaperExecutionService(
+        SimpleNamespace(
+            submit=lambda *a, **kw: SimpleNamespace(
+                order_ids=order_ids, perm_ids=perm_ids
+            )
+        ),
+        journal,
+    )
+    snapshot = _snapshot()
+    plan = _plan(snapshot)
+    with pytest.raises(ExecutionOutcomeUnknown, match="acknowledg"):
+        sender.submit(snapshot, plan, **SETTINGS)
+    assert journal.find(plan.fingerprint).state == "SUBMISSION_UNKNOWN"
+    assert not journal.owned_perm_ids(
+        account=snapshot.selected.account, con_id=snapshot.selected.con_id
+    )
+
+
+def test_uncertain_bracket_blocks_a_differently_priced_submission(tmp_path):
+    journal = ExecutionJournal(tmp_path / "orders.json")
+    snapshot = _snapshot()
+    original = journal.begin(snapshot, _plan(snapshot))
+    journal.mark_unknown(original.fingerprint)
+    changed = _plan(snapshot, stop_order_type="STP LMT")
+    assert changed.fingerprint != original.fingerprint
+    with pytest.raises(ExecutionBlocked, match="uncertain bracket"):
+        journal.begin(
+            snapshot, changed, stop_limit_offset=Decimal(5), stop_limit_unit="percent"
+        )
+
+
 def test_simultaneous_confirmations_send_once_across_journal_instances(
     tmp_path, monkeypatch
 ):

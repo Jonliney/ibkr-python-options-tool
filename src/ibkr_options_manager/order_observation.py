@@ -15,6 +15,7 @@ from time import monotonic
 from typing import Any, cast
 
 from .connection import validate_paper_connection
+from .execution import ExecutionBlocked, require_paper_management_snapshot
 from .ibkr_probe import (
     _INFORMATIONAL_ERROR_CODES,
     _load_ibapi,
@@ -68,6 +69,19 @@ def leased_client[F: Callable[..., Any]](function: F) -> F:
             if request is not None
             else (values["host"], values["port"], values["client_id"])
         )
+        snapshot = values.get("snapshot")
+        if snapshot is not None:
+            require_paper_management_snapshot(snapshot)
+            try:
+                validate_paper_connection(
+                    host=host,
+                    port=port,
+                    client_id=client_id,
+                    expected_account=snapshot.selected.account,
+                    timeout_seconds=values["timeout_seconds"],
+                )
+            except ValueError as error:
+                raise ExecutionBlocked(str(error)) from error
         with borrow_client(host, port, client_id):
             return function(*args, **kwargs)
 

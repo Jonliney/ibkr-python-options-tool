@@ -1,12 +1,28 @@
 # Trade history collector
 
-The collector supplies durable inputs for [trade analysis](TRADE_JOURNAL.md). It is a
-separate read-only process; opening the desktop app does **not** start it.
-The desktop dashboard and position Analysis tab read this same database. The
-desktop also records verified position observations and selected-contract fills;
-minute-price backfilling still requires this collector process.
+The read-only collector supplies minute bid prices and fills for
+[trade analysis](TRADE_JOURNAL.md). The desktop Dashboard and Analysis tab read
+the same database. The desktop records verified inventory and selected-contract
+fills, including fills from the session's closed-position refresh.
 
 ## Run
+
+In the desktop app, open **Settings**, enable **Collect price history**, then
+click **Refresh with settings**. The app starts a background pass and aims for
+the next completed minute on each subsequent pass. The preference survives restarts. Uncheck it
+and save to stop collection. Closing the app stops its background collector.
+The desktop collector uses client ID 19 by default, or the next unused ID
+among 20 and 21 if the desktop's order or observation connection uses 19.
+Use one collector per TWS client ID.
+
+When Analysis is open, the collector requests prices for the viewed contract
+first. It continues to track other saved options, including closed positions,
+through their expiration collection window. Requests are sequential and use
+one-shot historical bars. Analysis reads new saved bars automatically while
+open, including when the command-line collector is writing the shared database.
+Update timing depends on TWS response time and available bid bars.
+
+### Command line
 
 Use the existing Python environment and official TWS API installation. Leave TWS
 or IB Gateway running, signed into the expected paper account, with the required
@@ -75,7 +91,8 @@ could not proceed. `--once` returns 2 on errors. Continuous operation retries af
   The adapter resolves conId and verifies security type, expiry, strike, right,
   multiplier, currency and trading class before requesting prices. Missing or
   conflicting identities cannot relabel existing history. Position callbacks can
-  omit exchange; SMART is used to resolve that exact conId.
+  omit exchange; SMART is used to resolve that exact conId. Bar requests prefer
+  SMART when the verified contract details list it as a valid route.
 - `fills`: raw execution ID, side, quantity, price, account, contract, broker time,
   permanent ID and currency. Duplicate callbacks are idempotent; conflicting
   evidence for the same execution ID is rejected. Execution corrections with new

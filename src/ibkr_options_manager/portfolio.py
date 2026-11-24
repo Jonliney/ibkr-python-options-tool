@@ -16,7 +16,7 @@ from .broker import (
 from .broker.observations import working_orders_from_capture
 from .domain import ContractKey, WorkingOrder
 from .redaction import redact_accounts
-from .snapshot import _same_required_identity
+from .snapshot import _same_required_identity, observation_is_fresh
 
 
 class PortfolioStatus(StrEnum):
@@ -74,8 +74,8 @@ class PortfolioCoordinator:
         clock: Callable[[], Decimal],
         paper_execution_mode: bool = False,
     ) -> None:
-        if max_age_seconds <= 0:
-            raise ValueError("max_age_seconds must be positive")
+        if not max_age_seconds.is_finite() or max_age_seconds <= 0:
+            raise ValueError("max_age_seconds must be positive and finite")
         self._broker = broker
         self._max_age_seconds = max_age_seconds
         self._clock = clock
@@ -98,7 +98,9 @@ class PortfolioCoordinator:
         snapshot = self._current.snapshot
         if snapshot is None:
             return self._current
-        if self._clock() - snapshot.captured_at > self._max_age_seconds:
+        if not observation_is_fresh(
+            snapshot.captured_at, self._clock(), self._max_age_seconds
+        ):
             self._current = PortfolioResult(
                 PortfolioStatus.STALE,
                 None,
@@ -136,7 +138,7 @@ def _publish_portfolio(
         errors.append("TWS localhost-only mode was not verified")
     if request.expected_account not in capture.managed_accounts:
         errors.append("the configured paper account was not verified")
-    if now - capture.captured_at > max_age_seconds:
+    if not observation_is_fresh(capture.captured_at, now, max_age_seconds):
         errors.append("portfolio snapshot exceeded its freshness limit")
     if errors:
         return PortfolioResult(PortfolioStatus.BLOCKED, None, tuple(errors))

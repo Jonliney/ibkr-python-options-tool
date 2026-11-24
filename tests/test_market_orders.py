@@ -4,6 +4,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from ibkr_options_manager.broker import execution as transport
 from ibkr_options_manager.broker.execution import PaperSubmission
 from ibkr_options_manager.domain import ObservedExecution, WorkingOrder
 from ibkr_options_manager.execution import (
@@ -11,8 +12,10 @@ from ibkr_options_manager.execution import (
     ExecutionJournal,
     ExecutionOutcomeUnknown,
     JournalEntry,
+    MarketExitCandidate,
     PaperExecutionService,
 )
+from ibkr_options_manager.ibkr_probe import _IbapiImports
 from support.orders import _trailing_snapshot
 
 
@@ -68,6 +71,89 @@ def test_market_submission_records_quantity_before_transport(tmp_path):
     )[0]
     assert restored.market_quantity == 2
     assert restored.perm_ids == (901,)
+
+
+@pytest.mark.parametrize(
+    "notice_id,should_send", [(139, True), (141, False), (501, False)]
+)
+def test_market_writer_handles_only_replays_for_retired_order_ids(
+    tmp_path, monkeypatch, notice_id, should_send
+):
+    snapshot = _trailing_snapshot()
+    journal = ExecutionJournal(tmp_path / "market.json")
+    service = PaperExecutionService(SimpleNamespace(), journal)
+    pair = MarketExitCandidate(
+        snapshot.selected.account,
+        snapshot.selected.con_id,
+        139,
+        239,
+        17,
+        snapshot.position.quantity,
+        "GTC",
+        "app/tranche-1",
+        501,
+        240,
+    )
+    plan = replace(
+        service.prepare_position_market_exit(
+            snapshot, target_perm_ids=(), expected_client_id=17
+        ),
+        pairs=(pair,),
+    )
+    calls = []
+
+    class Wrapper:
+        pass
+
+    class Client:
+        def __init__(self, wrapper):
+            self.wrapper = wrapper
+
+        def connect(self, *_):
+            self.wrapper.nextValidId(501)
+
+        def run(self):
+            pass
+
+        def reqAllOpenOrders(self):
+            self.wrapper.error(notice_id, 202, "Order Canceled - reason:")
+            self.wrapper.openOrderEnd()
+
+        def reqPositions(self):
+            self.wrapper.position(
+                plan.selected.account,
+                SimpleNamespace(conId=plan.selected.con_id),
+                plan.quantity,
+                plan.raw_average_cost,
+            )
+            self.wrapper.positionEnd()
+
+        def reqExecutions(self, req_id, _filter):
+            self.wrapper.execDetailsEnd(req_id)
+
+        def placeOrder(self, order_id, contract, order):
+            calls.append(order_id)
+            order.clientId, order.permId = 17, 901
+            self.wrapper.openOrder(
+                order_id, contract, order, SimpleNamespace(status="Submitted")
+            )
+
+        def isConnected(self):
+            return False
+
+    monkeypatch.setattr(
+        transport,
+        "_load_ibapi",
+        lambda: _IbapiImports(Client, Wrapper, SimpleNamespace, object),
+    )
+    writer = transport.IbkrPaperExecutionBroker()
+    settings = dict(host="127.0.0.1", port=7497, client_id=17, timeout_seconds=1)
+    if should_send:
+        assert writer.submit_market(snapshot, plan, **settings).order_ids == (501,)
+    else:
+        with pytest.raises(ExecutionBlocked, match="IBKR error 202"):
+            writer.submit_market(snapshot, plan, **settings)
+    assert calls == ([501] if should_send else [])
 
 
 @pytest.mark.parametrize(

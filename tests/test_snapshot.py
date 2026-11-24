@@ -1,6 +1,8 @@
 from dataclasses import replace
 from decimal import Decimal
 
+import pytest
+
 from ibkr_options_manager.broker import (
     REQUIRED_COMPLETIONS,
     BrokerCapture,
@@ -282,6 +284,29 @@ def test_current_snapshot_expires_without_returning_cached_state() -> None:
     assert result.status is SnapshotStatus.STALE
     assert result.snapshot is None
     assert result.errors == ("snapshot exceeded its freshness limit",)
+
+
+@pytest.mark.parametrize("timestamp", ["102", "NaN", "Infinity", "95"])
+def test_refresh_with_invalid_capture_age_publishes_no_snapshot(timestamp):
+    broker = FakeReadOnlyBroker(
+        replace(complete_capture(), captured_at=Decimal(timestamp))
+    )
+    coordinator = SnapshotCoordinator(
+        broker, max_age_seconds=Decimal("5"), clock=lambda: Decimal("101")
+    )
+    assert coordinator.refresh(request()).status is SnapshotStatus.STALE
+    assert coordinator.current().snapshot is None
+
+
+def test_future_quote_does_not_count_as_fresh():
+    capture = complete_capture()
+    broker = FakeReadOnlyBroker(
+        replace(capture, quote=replace(capture.quote, observed_at=Decimal("102")))
+    )
+    coordinator = SnapshotCoordinator(
+        broker, max_age_seconds=Decimal("5"), clock=lambda: Decimal("101")
+    )
+    assert not coordinator.refresh(request()).snapshot.quote.fresh
 
 
 def test_invalid_multiplier_blocks_normalization_instead_of_raising() -> None:

@@ -111,6 +111,7 @@ class JournalEntry:
     hidden_from_workspace: bool = False
     market_quantity: int = 0
     market_reference_bid: str = ""
+    submission_client_id: int = 0
 
 
 def _entry_oca_prefix(entry: JournalEntry) -> str:
@@ -693,6 +694,13 @@ class ExecutionJournal:
             if entry.account == account
             and entry.con_id == con_id
             and entry.state in {"SUBMITTED", "RECONCILED", "PARTIALLY_RECONCILED"}
+            and (
+                entry.state != "SUBMITTED"
+                or not entry.expected_order_count
+                or _complete_acknowledgement(
+                    entry.expected_order_count, entry.order_ids, entry.perm_ids
+                )
+            )
             for perm_id in entry.perm_ids
             if perm_id > 0
         )
@@ -797,6 +805,7 @@ class ExecutionJournal:
         *,
         stop_limit_offset: Decimal | None = None,
         stop_limit_unit: str = "",
+        submission_client_id: int = 0,
     ) -> JournalEntry:
         fingerprint = plan.fingerprint
         if plan.status is not PlanStatus.VALID or fingerprint is None:
@@ -848,6 +857,16 @@ class ExecutionJournal:
             raise ExecutionBlocked(
                 "this plan fingerprint is already journaled; no retry is automatic"
             )
+        if any(
+            entry.fingerprint != fingerprint
+            and entry.account == snapshot.selected.account
+            and entry.con_id == snapshot.selected.con_id
+            and entry.layers
+            and entry.state in {"PREPARED", "SUBMISSION_UNKNOWN"}
+            and not self._may_replace_absent_attempt(entry, snapshot, entries)
+            for entry in entries
+        ):
+            raise ExecutionBlocked("this contract has an uncertain bracket submission")
         if prior_index is not None:
             # A known, app-owned attempt can be retired only after the exact
             # fresh snapshot proves every acknowledged broker order is gone.
@@ -878,6 +897,7 @@ class ExecutionJournal:
             expected_order_count=len(plan.pairs) * 2,
             snapshot_captured_at=str(snapshot.captured_at),
             oca_prefix=oca_prefix,
+            submission_client_id=submission_client_id,
             layers=tuple(
                 JournalLayer(
                     quantity=pair.quantity,
@@ -1476,6 +1496,15 @@ class ExecutionJournal:
         for index in range(len(entries) - 1, -1, -1):
             entry = entries[index]
             if entry.fingerprint == fingerprint:
+                if (order_ids or perm_ids) and not _complete_acknowledgement(
+                    entry.expected_order_count, order_ids, perm_ids
+                ):
+                    reason = "TWS acknowledgement was incomplete or ambiguous"
+                    entries[index] = replace(
+                        entry, state="SUBMISSION_UNKNOWN", submission_error=reason
+                    )
+                    self._write(tuple(entries))
+                    raise ExecutionOutcomeUnknown(reason)
                 layers = entry.layers
                 if len(perm_ids) == len(layers) * 2 and all(perm_ids):
                     layers = tuple(
@@ -1486,31 +1515,12 @@ class ExecutionJournal:
                         )
                         for layer_index, layer in enumerate(layers)
                     )
-                updated = JournalEntry(
-                    fingerprint=entry.fingerprint,
-                    account=entry.account,
-                    con_id=entry.con_id,
+                updated = replace(
+                    entry,
                     state="SUBMISSION_UNKNOWN" if not perm_ids else "SUBMITTED",
-                    expected_order_count=entry.expected_order_count,
                     order_ids=order_ids,
                     perm_ids=perm_ids,
-                    snapshot_captured_at=entry.snapshot_captured_at,
-                    oca_prefix=entry.oca_prefix,
-                    submission_error=entry.submission_error,
-                    cancellation_source=entry.cancellation_source,
-                    cancellation_order_id=entry.cancellation_order_id,
-                    cancellation_perm_id=entry.cancellation_perm_id,
-                    hidden_from_workspace=entry.hidden_from_workspace,
-                    market_quantity=entry.market_quantity,
-                    market_reference_bid=entry.market_reference_bid,
                     layers=layers,
-                    fills=entry.fills,
-                    trailing_quantity=entry.trailing_quantity,
-                    trailing_stop=entry.trailing_stop,
-                    trailing_value=entry.trailing_value,
-                    trailing_unit=entry.trailing_unit,
-                    trailing_limit_offset=entry.trailing_limit_offset,
-                    trailing_tif=entry.trailing_tif,
                 )
                 entries[index] = updated
                 self._write(tuple(entries))
@@ -1925,6 +1935,10 @@ class ExecutionJournal:
                     (order.oca_group, order.action, order.order_type, order.perm_id)
                     for order in snapshot.working_orders
                     if order.key == snapshot.selected
+                    and (
+                        not entry.submission_client_id
+                        or order.client_id == entry.submission_client_id
+                    )
                 ]
                 if snapshot.completed_orders_complete:
                     candidates.extend(
@@ -1932,6 +1946,10 @@ class ExecutionJournal:
                         for order in snapshot.completed_orders
                         if order.account == entry.account
                         and order.con_id == entry.con_id
+                        and (
+                            not entry.submission_client_id
+                            or order.client_id == entry.submission_client_id
+                        )
                     )
                 for order_type, field in (
                     ("LMT", "target_perm_id"),
@@ -2203,6 +2221,14 @@ class ExecutionJournal:
         later snapshot can promote the entry once every planned order is
         observed. Older journals have no count and are marked ``RECONCILED``.
         """
+        if (
+            not snapshot.connected
+            or not snapshot.complete
+            or not snapshot.fresh
+            or not snapshot.paper_account_verified
+            or snapshot.errors
+        ):
+            return ()
         entries = list(self._entries())
         ambiguous = ambiguous_oca_prefixes(entries)
         reconciled: list[JournalEntry] = []
@@ -2234,18 +2260,14 @@ class ExecutionJournal:
                 or len(observed) == entry.expected_order_count
                 else "PARTIALLY_RECONCILED"
             )
-            updated = JournalEntry(
-                fingerprint=entry.fingerprint,
-                account=entry.account,
-                con_id=entry.con_id,
+            updated = replace(
+                entry,
                 state=state,
-                expected_order_count=entry.expected_order_count,
                 order_ids=tuple(order.order_id for order in observed),
                 perm_ids=tuple(order.perm_id for order in observed),
-                snapshot_captured_at=entry.snapshot_captured_at,
-                oca_prefix=entry.oca_prefix,
-                layers=entry.layers,
-                fills=entry.fills,
+                submission_error=(
+                    entry.submission_error if state != "RECONCILED" else ""
+                ),
             )
             entries[index] = updated
             reconciled.append(updated)
@@ -2259,7 +2281,7 @@ class ExecutionJournal:
             payload = json.loads(self._path.read_text())
         except FileNotFoundError:
             return ()
-        except (OSError, json.JSONDecodeError) as error:
+        except (OSError, UnicodeError, json.JSONDecodeError) as error:
             raise ExecutionBlocked(
                 f"execution journal is unreadable: {error}"
             ) from error
@@ -2279,6 +2301,7 @@ class ExecutionJournal:
                     resolution_captured_at=str(item.get("resolution_captured_at", "")),
                     oca_prefix=str(item.get("oca_prefix", "")),
                     submission_error=str(item.get("submission_error", "")),
+                    submission_client_id=int(item.get("submission_client_id", 0)),
                     market_quantity=int(item.get("market_quantity", 0)),
                     market_reference_bid=str(item.get("market_reference_bid", "")),
                     cancellation_source=str(item.get("cancellation_source", "")),
@@ -2365,6 +2388,16 @@ def require_paper_management_snapshot(snapshot: BrokerSnapshot) -> None:
         raise ExecutionBlocked("paper account verification is required")
     if not snapshot.connected or not snapshot.complete or not snapshot.fresh:
         raise ExecutionBlocked("a complete, fresh connection snapshot is required")
+    if snapshot.errors or snapshot.connection_epoch <= 0:
+        raise ExecutionBlocked("the connection snapshot has unresolved broker errors")
+    if (
+        snapshot.position.key != snapshot.selected
+        or snapshot.contract.con_id != snapshot.selected.con_id
+        or snapshot.contract.sec_type != "OPT"
+    ):
+        raise ExecutionBlocked(
+            "the selected option contract does not match the position"
+        )
     if not snapshot.localhost_only:
         raise ExecutionBlocked("localhost-only TWS access is required")
     if not snapshot.api_read_only_observed or snapshot.read_only_api:
@@ -2376,7 +2409,11 @@ def require_paper_execution_snapshot(
     plan: PlanResult,
 ) -> None:
     """Validate a fresh, quantity-safe plan before opening a TWS writer."""
-    if plan.status is not PlanStatus.VALID or plan.fingerprint is None:
+    if (
+        plan.status is not PlanStatus.VALID
+        or plan.fingerprint is None
+        or not plan.pairs
+    ):
         raise ExecutionBlocked("the refreshed plan is not valid")
     outside_rth = supports_outside_rth(snapshot)
     if any(
@@ -2480,6 +2517,8 @@ class PaperExecutionService:
             return self._journal.record_submission(
                 fingerprint, order_ids=order_ids, perm_ids=perm_ids
             )
+        except ExecutionOutcomeUnknown:
+            raise
         except ExecutionBlocked as error:
             raise ExecutionOutcomeUnknown(
                 f"TWS acknowledged the order but its journal receipt could not "
@@ -2512,6 +2551,7 @@ class PaperExecutionService:
             plan,
             stop_limit_offset=stop_limit_offset,
             stop_limit_unit=stop_limit_unit,
+            submission_client_id=client_id,
         )
         submission_plan = plan
         if entry.oca_prefix:
@@ -2543,8 +2583,12 @@ class PaperExecutionService:
             )
             order_ids = tuple(int(value) for value in result.order_ids)
             perm_ids = tuple(int(value) for value in result.perm_ids)
-            if not order_ids or len(order_ids) != len(perm_ids) or not all(perm_ids):
-                raise ExecutionBlocked("TWS acknowledgement was incomplete")
+            if not _complete_acknowledgement(
+                entry.expected_order_count, order_ids, perm_ids
+            ):
+                raise ExecutionBlocked(
+                    "TWS acknowledgement was incomplete or ambiguous"
+                )
         except Exception as error:
             self._journal.mark_unknown(entry.fingerprint, reason=str(error))
             if isinstance(error, ExecutionOutcomeUnknown):
@@ -3858,6 +3902,17 @@ class PaperExecutionService:
         )
 
 
+def _complete_acknowledgement(
+    expected_count: int, order_ids: tuple[int, ...], perm_ids: tuple[int, ...]
+) -> bool:
+    return (
+        expected_count > 0
+        and len(order_ids) == len(set(order_ids)) == expected_count
+        and len(perm_ids) == len(set(perm_ids)) == expected_count
+        and all(value > 0 for value in (*order_ids, *perm_ids))
+    )
+
+
 def default_paper_journal_path() -> Path:
     """Return the user-local, durable paper submission journal location."""
     if sys.platform == "darwin":
@@ -3939,12 +3994,24 @@ def _complete_app_oca_orders(
             expected_limit is not None and not expected_limit.is_finite()
         ):
             return ()
+        known_ids = {
+            "LMT": layer.target_perm_id,
+            layer.stop_order_type: layer.stop_perm_id,
+        }
         if (
             len(pair) != 2
             or {order.order_type for order in pair} != {"LMT", layer.stop_order_type}
+            or len({order.client_id for order in pair}) != 1
             or any(
                 not order.remaining.is_finite()
                 or not 0 < order.remaining <= layer.quantity
+                or order.parent_id != 0
+                or order.status not in {"Submitted", "PreSubmitted"}
+                or (
+                    entry.submission_client_id > 0
+                    and order.client_id != entry.submission_client_id
+                )
+                or known_ids[order.order_type] not in {0, order.perm_id}
                 for order in pair
             )
             or pair[0].remaining != pair[1].remaining
@@ -3959,4 +4026,10 @@ def _complete_app_oca_orders(
         ):
             return ()
         complete.extend(sorted(pair, key=lambda order: order.order_type))
+    if not _complete_acknowledgement(
+        len(complete),
+        tuple(order.order_id for order in complete),
+        tuple(order.perm_id for order in complete),
+    ):
+        return ()
     return tuple(complete)

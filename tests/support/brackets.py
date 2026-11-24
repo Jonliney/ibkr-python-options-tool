@@ -49,7 +49,9 @@ def _writer(monkeypatch, mode="normal", quantity=2, snapshot=None):
                     order.lmtPrice = float(prior.limit_price)
                 if prior.stop_price is not None:
                     order.auxPrice = float(prior.stop_price)
-                self.broker_orders[prior.order_id] = (order, prior.status)
+                self.broker_orders[prior.order_id, prior.perm_id] = (
+                    order, prior.status
+                )
             self.scan_number = 0
             self.previous_execution_request = None
 
@@ -112,13 +114,19 @@ def _writer(monkeypatch, mode="normal", quantity=2, snapshot=None):
                 return
             if mode == "stop-held" and order.orderType != "LMT":
                 status = "PendingSubmit"
-            self.broker_orders[oid] = (order, status)
+            self.broker_orders[oid, order.permId] = (order, status)
             self.wrapper.openOrder(oid, contract, order, SimpleNamespace(status=status))
 
         def reqAllOpenOrders(self):
             self.scan_number += 1
-            reads.append(("orders", tuple(self.broker_orders)))
-            for oid, (order, status) in self.broker_orders.items():
+            reads.append(("orders", tuple(oid for oid, _ in self.broker_orders)))
+            if mode == "new-manual-order" and self.scan_number == 1:
+                other = copy(next(iter(self.broker_orders.values()))[0])
+                other.permId += 1
+                self.wrapper.openOrder(
+                    0, contract, other, SimpleNamespace(status="Submitted")
+                )
+            for (oid, _), (order, status) in self.broker_orders.items():
                 if mode == "missing-stop-before" and self.scan_number == 2:
                     continue
                 if (

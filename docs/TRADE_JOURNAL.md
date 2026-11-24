@@ -133,10 +133,10 @@ in the journal. Data is isolated by account; reusing a contract ID across accoun
 does not merge their trade results.
 
 The desktop writes complete verified inventory observations and fills recovered
-when a position is selected. The separate
-[collector](TRADE_HISTORY_COLLECTOR.md) still handles continuous fill discovery and
-minute-price backfill. Run it with the same database for full coverage; supply
-its `--execution-timezone` when TWS times omit the login timezone. Collection and
+when a position is selected. Enable **Collect price history** in Settings for
+continuous fill discovery and minute-price backfill. The same
+[collector](TRADE_HISTORY_COLLECTOR.md) can run from the command line with
+`--execution-timezone` when TWS times omit the login timezone. Collection and
 broker-history limits remain visible in the analysis.
 
 All historical observation/analysis data now belongs to this database. The
