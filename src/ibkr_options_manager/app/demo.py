@@ -650,9 +650,17 @@ class DemoPaperExecutionTransport:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmission:
         """Acknowledge a simulated cancellation without contacting TWS."""
-        del snapshot, host, port, client_id, timeout_seconds
+        del (
+            snapshot,
+            host,
+            port,
+            client_id,
+            timeout_seconds,
+            confirmed_cancelled_order_ids,
+        )
         target = candidate.target_order_id
         stop = candidate.stop_order_id
         return PaperSubmission(order_ids=tuple(sorted((target, stop))), perm_ids=())
@@ -704,9 +712,10 @@ class DemoPaperExecutionTransport:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmission:
         """Acknowledge one synthetic trailing order without contacting TWS."""
-        del plan, host, port, client_id, timeout_seconds
+        del plan, host, port, client_id, timeout_seconds, confirmed_cancelled_order_ids
         if self._journal is None:
             raise ValueError("demo journal is unavailable")
         entries = self._journal.submission_entries(

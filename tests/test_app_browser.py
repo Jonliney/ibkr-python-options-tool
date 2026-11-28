@@ -1,5 +1,6 @@
 import json
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 
@@ -190,6 +191,82 @@ def test_local_feedback_settles_without_hiding_errors_or_replacing_busy_controls
         "checkRemoved": True,
         "busy": "Refreshing…",
     }]
+
+
+def test_blocked_position_exit_dismisses_when_editing_stops(tmp_path, monkeypatch):
+    workbench = _trailing_scenario_workbench(tmp_path, "working-trail")
+    snapshot = workbench._view_model.latest_snapshot()
+    assert snapshot is not None
+    after_close = replace(
+        snapshot,
+        contract=replace(snapshot.contract, trading_class="XSP"),
+        server_time=int(datetime(2026, 11, 24, 22, tzinfo=UTC).timestamp()),
+        liquid_hours="20261124:0930-1615",
+        hours_time_zone="America/New_York",
+    )
+    monkeypatch.setattr(workbench._view_model, "latest_snapshot", lambda: after_close)
+    response = TestClient(workbench.app).post(
+        workbench.path + "action", data={"action": "market-exit-selected"}
+    )
+    assert "SPX and XSP market exits require" in response.text
+
+    server, thread, port = _start_local_server(workbench.app)
+    view = QWebEngineView()
+    loop = QEventLoop()
+    observed = []
+
+    def inspected(value):
+        observed.append(value)
+        if value:
+            view.reload()
+        else:
+            loop.quit()
+
+    def loaded(ok):
+        if not ok:
+            loop.quit()
+            return
+        if observed:
+            view.page().runJavaScript(
+                "!document.querySelector('[data-action-feedback=review]')",
+                lambda value: (observed.append(value), loop.quit()),
+            )
+            return
+        view.page().runJavaScript(
+            """(() => {
+              const notice = () => document.querySelector(
+                '[data-action-feedback=review]');
+              const visible = Boolean(notice()?.getClientRects().length);
+              const button = document.querySelector('[data-move-stops-to-be]:enabled');
+              if (!visible || !button) return null;
+              notice().querySelector('p').click();
+              const afterInsideClick = Boolean(notice()?.getClientRects().length);
+              button.click();
+              return JSON.stringify({
+                afterInsideClick,
+                afterMoveStops: Boolean(notice()?.getClientRects().length),
+                staged: document.querySelector('[data-raise-stops-only]').value,
+              });
+            })()""",
+            inspected,
+        )
+
+    try:
+        view.loadFinished.connect(loaded)
+        view.setUrl(QUrl(f"http://127.0.0.1:{port}{workbench.path}"))
+        QTimer.singleShot(5000, loop.quit)
+        loop.exec()
+    finally:
+        view.close()
+        server.should_exit = True
+        thread.join(timeout=2)
+
+    assert len(observed) == 2 and observed[1] is True
+    assert json.loads(observed[0]) == {
+        "afterInsideClick": True,
+        "afterMoveStops": False,
+        "staged": "yes",
+    }
 
 
 def test_contextual_feedback_fits_management_at_desktop_sizes(tmp_path):

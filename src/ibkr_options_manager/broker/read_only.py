@@ -84,6 +84,8 @@ class CapturedContract:
     trading_class: str
     exchange: str
     local_symbol: str
+    liquid_hours: str = ""
+    hours_time_zone: str = ""
 
 
 @dataclass(frozen=True, slots=True)

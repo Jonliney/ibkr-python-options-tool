@@ -25,6 +25,7 @@ from ..execution import (
     TrailingChangeCandidate,
     require_paper_execution_snapshot,
     require_paper_management_snapshot,
+    require_position_market_session,
 )
 from ..ibkr_probe import (
     _INFORMATIONAL_ERROR_CODES,
@@ -36,11 +37,26 @@ from ..price_update_trace import record_price_update_event
 from ..redaction import redact_account
 from ..trailing import TrailingPlan, plan_entire_position
 
+_TRAIL_CANCEL_CHECK_INTERVAL = 0.5
+_TRAIL_CANCEL_MAX_CHECK_INTERVAL = 4.0
+_CANCELLED_STATUSES = {"Cancelled", "ApiCancelled"}
+
 
 @dataclass(frozen=True, slots=True)
 class PaperSubmission:
     order_ids: tuple[int, ...]
     perm_ids: tuple[int, ...]
+
+
+def _retired_order_ids(
+    snapshot: BrokerSnapshot, order_ids: frozenset[int], client_id: int
+) -> set[int]:
+    working_ids = {
+        order.order_id
+        for order in snapshot.working_orders
+        if order.client_id == client_id
+    }
+    return {order_id for order_id in order_ids if order_id > 0} - working_ids
 
 
 def _cancel_order(app: Any, order_id: int) -> None:
@@ -210,7 +226,11 @@ class IbkrPaperExecutionBroker:
         """Change or cancel one same-client trail after exact prewrite verification."""
         require_paper_management_snapshot(snapshot)
         prior = candidate.order
-        if prior.client_id != client_id or prior.key != snapshot.selected:
+        if (
+            prior.perm_id <= 0
+            or prior.client_id != client_id
+            or prior.key != snapshot.selected
+        ):
             raise ExecutionBlocked("the selected trailing order does not match TWS")
         imports = _load_ibapi()
 
@@ -226,6 +246,9 @@ class IbkrPaperExecutionBroker:
                 self.remaining: Decimal | None = None
                 self.errors: list[str] = []
                 self.sent = False
+                self.completed_done = Event()
+                self.cancel_terminal: list[bool] = []
+                self.cancel_order_open = False
 
             def nextValidId(self, _order_id: int) -> None:
                 self.ready.set()
@@ -233,15 +256,24 @@ class IbkrPaperExecutionBroker:
             def openOrder(
                 self, order_id: int, contract: Any, order: Any, state: Any
             ) -> None:
+                perm_id = int(getattr(order, "permId", 0) or 0)
+                if (
+                    self.sent
+                    and candidate.cancel
+                    and (int(order_id) == prior.order_id or perm_id == prior.perm_id)
+                ):
+                    self.cancel_order_open = True
                 if int(order_id) != prior.order_id:
                     return
-                if int(getattr(order, "permId", 0) or 0) != prior.perm_id:
+                if perm_id != prior.perm_id:
                     self.errors.append("the trailing permanent ID changed")
                     return
                 if int(getattr(contract, "conId", 0) or 0) != snapshot.selected.con_id:
                     self.errors.append("the trailing contract changed")
                     return
-                if self.sent and not candidate.cancel:
+                if self.sent:
+                    if candidate.cancel:
+                        return
                     try:
                         stop = Decimal(str(order.trailStopPrice))
                         offset = _observed_trailing_offset(order.lmtPriceOffset)
@@ -281,6 +313,40 @@ class IbkrPaperExecutionBroker:
             def openOrderEnd(self) -> None:
                 self.orders_done.set()
 
+            def completedOrder(self, contract: Any, order: Any, state: Any) -> None:
+                if int(getattr(order, "permId", 0) or 0) != prior.perm_id:
+                    return
+                status = str(getattr(state, "status", ""))
+                completed = str(getattr(state, "completedStatus", ""))
+                # Older completed-order payloads omit API IDs. The permanent
+                # ID binds this record to the trail verified before cancellation.
+                self.cancel_terminal.append(
+                    int(getattr(contract, "conId", 0) or 0) == prior.key.con_id
+                    and str(getattr(order, "account", "")) == prior.key.account
+                    and int(getattr(order, "orderId", 0) or 0) in {0, prior.order_id}
+                    and int(getattr(order, "clientId", 0) or 0) in {0, client_id}
+                    and str(getattr(order, "action", "")) == "SELL"
+                    and str(getattr(order, "orderType", "")) == prior.order_type
+                    and not getattr(order, "ocaGroup", "")
+                    and (status or completed) in _CANCELLED_STATUSES
+                    and not (
+                        status
+                        and completed in _CANCELLED_STATUSES | {"Filled", "Inactive"}
+                        and status != completed
+                    )
+                )
+
+            def completedOrdersEnd(self) -> None:
+                self.completed_done.set()
+
+            def request_cancel_evidence(self) -> None:
+                self.completed_done.clear()
+                self.orders_done.clear()
+                self.cancel_terminal.clear()
+                self.cancel_order_open = False
+                self.reqCompletedOrders(True)
+                self.reqOpenOrders()
+
             def orderStatus(self, order_id: int, status: str, *args: Any) -> None:
                 if not self.sent and int(order_id) == prior.order_id:
                     self.status = status
@@ -288,13 +354,11 @@ class IbkrPaperExecutionBroker:
                         self.remaining = Decimal(str(args[1]))
                     except (IndexError, InvalidOperation, ValueError):
                         self.errors.append("TWS returned an invalid trailing quantity")
-                if (
-                    self.sent
-                    and candidate.cancel
-                    and int(order_id) == prior.order_id
-                    and status in {"Cancelled", "ApiCancelled"}
-                ):
-                    self.acknowledged.set()
+                if self.sent and candidate.cancel and int(order_id) == prior.order_id:
+                    if status in _CANCELLED_STATUSES:
+                        self.acknowledged.set()
+                    elif status == "Filled":
+                        self.errors.append("TWS reported the trailing order filled")
 
             def error(self, req_id: int, *args: Any) -> None:
                 code, message = _parse_error_arguments(args)
@@ -393,13 +457,36 @@ class IbkrPaperExecutionBroker:
                 app.placeOrder(
                     prior.order_id, _build_submission_contract(imports, snapshot), order
                 )
+            checking = False
+            check_interval = _TRAIL_CANCEL_CHECK_INTERVAL
+            next_check = monotonic() + check_interval
             while (
                 not app.acknowledged.is_set()
                 and not app.errors
+                and app.isConnected()
                 and monotonic() < deadline
             ):
+                if candidate.cancel:
+                    finished = app.completed_done.is_set() and app.orders_done.is_set()
+                    if checking and finished:
+                        if app.cancel_terminal and app.cancel_terminal != [True]:
+                            app.errors.append(
+                                "TWS did not acknowledge the trailing change with "
+                                "a matching terminal cancellation"
+                            )
+                            break
+                        if app.cancel_terminal and not app.cancel_order_open:
+                            app.acknowledged.set()
+                            break
+                    if (not checking or finished) and monotonic() >= next_check:
+                        app.request_cancel_evidence()
+                        checking = True
+                        check_interval = min(
+                            2 * check_interval, _TRAIL_CANCEL_MAX_CHECK_INTERVAL
+                        )
+                        next_check = monotonic() + check_interval
                 sleep(0.02)
-            if app.errors or not app.acknowledged.is_set():
+            if app.errors or not app.isConnected() or not app.acknowledged.is_set():
                 raise ExecutionOutcomeUnknown(
                     "; ".join(app.errors)
                     or "TWS did not acknowledge the trailing change"
@@ -425,6 +512,7 @@ class IbkrPaperExecutionBroker:
         timeout_seconds: float,
     ) -> PaperSubmission:
         require_paper_management_snapshot(snapshot)
+        require_position_market_session(snapshot)
         if (
             snapshot.selected != plan.selected
             or snapshot.contract != plan.contract
@@ -604,6 +692,7 @@ class IbkrPaperExecutionBroker:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmission:
         """Submit one standalone paper trailing exit after the service's final check."""
         require_paper_management_snapshot(snapshot)
@@ -617,6 +706,9 @@ class IbkrPaperExecutionBroker:
             or plan.request.tif != "GTC"
         ):
             raise ExecutionBlocked("the trailing plan no longer matches TWS")
+        retired_ids = _retired_order_ids(
+            snapshot, confirmed_cancelled_order_ids, client_id
+        )
         imports = _load_ibapi()
         from ibapi.order import Order
 
@@ -652,6 +744,8 @@ class IbkrPaperExecutionBroker:
 
             def error(self, req_id: int, *args: Any) -> None:
                 code, message = _parse_error_arguments(args)
+                if code == 202 and req_id in retired_ids and req_id != self.order_id:
+                    return
                 if code not in _INFORMATIONAL_ERROR_CODES:
                     self.errors.append(
                         f"IBKR error reqId={req_id} code={code}: {message}"
@@ -668,6 +762,13 @@ class IbkrPaperExecutionBroker:
             reader.start()
             if not app.ready.wait(max(0, deadline - monotonic())):
                 raise ExecutionBlocked("TWS did not issue a next valid order ID")
+            if app.errors or not app.isConnected():
+                raise ExecutionBlocked("; ".join(app.errors) or "TWS disconnected")
+            if (
+                app.next_order_id <= 0
+                or app.next_order_id in confirmed_cancelled_order_ids
+            ):
+                raise ExecutionBlocked("TWS did not issue a distinct trailing order ID")
             order = Order()
             order.action = "SELL"
             order.orderType = (
@@ -768,7 +869,9 @@ class IbkrPaperExecutionBroker:
                 observed_client = int(getattr(order, "clientId", -1))
                 perm_id = int(getattr(order, "permId", 0) or 0)
                 record = (
-                    copy(contract), copy(order), str(getattr(state, "status", ""))
+                    copy(contract),
+                    copy(order),
+                    str(getattr(state, "status", "")),
                 )
                 if self.scan is not None:
                     self.scan[perm_id, observed_client, order_id] = record
@@ -964,6 +1067,7 @@ class IbkrPaperExecutionBroker:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmission:
         """Cancel one exact owned OCA pair and verify both legs disappeared."""
         if (
@@ -976,6 +1080,9 @@ class IbkrPaperExecutionBroker:
             raise ExecutionBlocked("the cancellation candidate does not match TWS")
         imports = _load_ibapi()
         selected_ids = {candidate.target_order_id, candidate.stop_order_id}
+        retired_ids = _retired_order_ids(
+            snapshot, confirmed_cancelled_order_ids, client_id
+        )
 
         class App(imports.EWrapper, imports.EClient):  # type: ignore[name-defined, misc]
             def __init__(self) -> None:
@@ -1017,6 +1124,8 @@ class IbkrPaperExecutionBroker:
                 if code == 202 and req_id in selected_ids:
                     self.cancelled.add(int(req_id))
                     return
+                if code == 202 and req_id in retired_ids:
+                    return
                 if code not in _INFORMATIONAL_ERROR_CODES:
                     self.errors.append(
                         f"IBKR error reqId={req_id} code={code}: {message}"
@@ -1050,6 +1159,8 @@ class IbkrPaperExecutionBroker:
             reader.start()
             if not app.ready.wait(max(0, deadline - monotonic())):
                 raise ExecutionBlocked("TWS did not issue a next valid order ID")
+            if app.errors or not app.isConnected():
+                raise ExecutionBlocked("; ".join(app.errors) or "TWS disconnected")
             trace("transport_ready")
             for order_id in sorted(selected_ids):
                 _cancel_order(app, order_id)

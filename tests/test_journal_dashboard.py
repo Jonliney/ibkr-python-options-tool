@@ -233,7 +233,7 @@ def test_dashboard_filters_analysis_and_management_roundtrip():
         assert 'id="journal-stop"' not in html
         assert "Entry timing" not in html
         assert "journal-recovery-table" not in html
-        assert "Daily cumulative gross realised" in html
+        assert "30-day cumulative gross realised" in html
         assert "Closed · entry unknown" not in html
         assert "Order changes" not in html
         rows = workbench._journal_rows()
@@ -532,15 +532,21 @@ def test_equity_chart_groups_close_dates_and_sums_daily_pnl():
             replace(original, row_id="b", exit_at=90000, realized_pnl=D(-40)),
             replace(original, row_id="c", exit_at=259200, realized_pnl=D(10)),
             replace(original, row_id="unknown", exit_at=None, realized_pnl=D(1000)),
+            replace(original, row_id="older", exit_at=0, realized_pnl=D(1000)),
+            replace(original, row_id="future", exit_at=31 * 86400, realized_pnl=D(1000)),
         )
-        html = to_xml(_equity_chart(rows[::-1]))
-        assert html.count("data-point-label=") == 2
+        html = to_xml(_equity_chart(rows[::-1], currency="USD", as_of=30 * 86400))
+        assert html.count("data-point-label=") == 30
+        assert html.count('data-has-trades="true"') == 2
+        assert "03 Jan · Day P&amp;L $0.00 · Cumulative P&amp;L $60.00" in html
+        assert "31 Jan · Day P&amp;L $0.00 · Cumulative P&amp;L $70.00" in html
         assert "02 Jan · Day P&amp;L $60.00 · Cumulative P&amp;L $60.00" in html
         assert "04 Jan · Day P&amp;L $10.00 · Cumulative P&amp;L $70.00" in html
         assert "View trades" in html and "Starting P&amp;L" not in html
         assert 'data-x-fraction="0"' in html and 'data-x-fraction="1"' in html
-        single = to_xml(_equity_chart(rows[:2]))
-        assert single.count("data-point-label=") == 1
+        empty = to_xml(_equity_chart((), currency="USD", as_of=30 * 86400))
+        assert empty.count("data-point-label=") == 30
+        assert 'data-has-trades="true"' not in empty
     finally:
         workbench.close()
 

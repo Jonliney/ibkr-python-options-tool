@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from decimal import Decimal, InvalidOperation
 from threading import Event, Thread
 from time import monotonic
@@ -468,7 +468,15 @@ def _build_capture_app(imports: _IbapiImports) -> Any:
         def contractDetails(self, reqId: int, contractDetails: Any) -> None:
             if reqId != self.contract_request_id:
                 return
-            self.contract_details.append(_capture_contract(contractDetails.contract))
+            self.contract_details.append(
+                replace(
+                    _capture_contract(contractDetails.contract),
+                    liquid_hours=str(getattr(contractDetails, "liquidHours", "") or ""),
+                    hours_time_zone=str(
+                        getattr(contractDetails, "timeZoneId", "") or ""
+                    ),
+                )
+            )
             self.contract_details_raw.append(contractDetails)
 
         def contractDetailsEnd(self, reqId: int) -> None:

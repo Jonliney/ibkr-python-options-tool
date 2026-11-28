@@ -8,6 +8,7 @@ import sys
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
+from datetime import datetime
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from functools import wraps
 from hashlib import sha256
@@ -15,6 +16,7 @@ from pathlib import Path
 from threading import Lock, RLock
 from typing import TYPE_CHECKING, Concatenate, Protocol, runtime_checkable
 from uuid import uuid4
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .domain import (
     BrokerSnapshot,
@@ -442,6 +444,7 @@ class PaperOcaCancellationTransport(Protocol):
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmissionResult: ...
 
 
@@ -456,6 +459,7 @@ class PaperTrailingTransport(Protocol):
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> PaperSubmissionResult: ...
 
 
@@ -1676,6 +1680,36 @@ class ExecutionJournal:
             )
         )
 
+    @_journal_update
+    def dismiss_cancelled_market(
+        self, snapshot: BrokerSnapshot, fingerprint: str, attempt_captured_at: str
+    ) -> JournalEntry:
+        """Hide a cancelled market row while preserving its order and fills."""
+        from .market_outcome import classify_market, market_snapshot_is_current
+
+        self.record_executions(snapshot)
+        matches = [
+            entry
+            for entry in self.market_entries(
+                account=snapshot.selected.account, con_id=snapshot.selected.con_id
+            )
+            if entry.fingerprint == fingerprint
+            and entry.snapshot_captured_at == attempt_captured_at
+        ]
+        if len(matches) != 1:
+            raise ExecutionBlocked(
+                "the cancelled market record is missing or ambiguous"
+            )
+        entry = matches[0]
+        if (
+            not market_snapshot_is_current(entry, snapshot)
+            or classify_market(entry, snapshot).status != "CANCELLED"
+        ):
+            raise ExecutionBlocked("refresh and verify the market cancellation first")
+        updated = replace(entry, hidden_from_workspace=True)
+        self._write(tuple(updated if row == entry else row for row in self._entries()))
+        return updated
+
     def trailing_entries(
         self, *, account: str, con_id: int
     ) -> tuple[JournalEntry, ...]:
@@ -2404,6 +2438,48 @@ def require_paper_management_snapshot(snapshot: BrokerSnapshot) -> None:
         raise ExecutionBlocked("TWS must explicitly report API read-only mode disabled")
 
 
+def require_position_market_session(snapshot: BrokerSnapshot) -> None:
+    """For SPX/XSP, require the exact contract's TWS regular session for MKT."""
+    if snapshot.contract.trading_class.upper() not in {"SPX", "SPXW", "SPXPM", "XSP"}:
+        return
+    unknown = "TWS regular trading hours for this option could not be verified"
+    if snapshot.server_time is None or not snapshot.hours_time_zone:
+        raise ExecutionBlocked(unknown)
+    try:
+        zone = ZoneInfo(snapshot.hours_time_zone)
+        now = datetime.fromtimestamp(snapshot.server_time, zone)
+        date = now.strftime("%Y%m%d")
+        sessions = [
+            item.partition(":")[2]
+            for item in snapshot.liquid_hours.split(";")
+            if item.startswith(f"{date}:")
+        ]
+        if len(sessions) != 1 or not sessions[0]:
+            raise ValueError("missing or ambiguous regular session")
+        intervals = []
+        if sessions[0] != "CLOSED":
+            for span in sessions[0].split(","):
+                start, end = span.split("-")
+                if ":" not in start:
+                    start = f"{date}:{start}"
+                if ":" not in end:
+                    end = f"{date}:{end}"
+                opening, closing = (
+                    datetime.strptime(value, "%Y%m%d:%H%M").replace(tzinfo=zone)
+                    for value in (start, end)
+                )
+                if closing <= opening:
+                    raise ValueError("invalid regular session interval")
+                intervals.append((opening, closing))
+    except (ValueError, OverflowError, OSError, ZoneInfoNotFoundError) as error:
+        raise ExecutionBlocked(unknown) from error
+    if not any(opening <= now < closing for opening, closing in intervals):
+        raise ExecutionBlocked(
+            "SPX and XSP market exits require the contract's regular trading hours. "
+            "Use a limit order in TWS during an eligible extended session"
+        )
+
+
 def require_paper_execution_snapshot(
     snapshot: BrokerSnapshot,
     plan: PlanResult,
@@ -2643,6 +2719,13 @@ class PaperExecutionService:
         self, snapshot: BrokerSnapshot, fingerprint: str, attempt_captured_at: str
     ) -> JournalEntry:
         return self._journal.dismiss_cancelled_trailing(
+            snapshot, fingerprint, attempt_captured_at
+        )
+
+    def dismiss_cancelled_market(
+        self, snapshot: BrokerSnapshot, fingerprint: str, attempt_captured_at: str
+    ) -> JournalEntry:
+        return self._journal.dismiss_cancelled_market(
             snapshot, fingerprint, attempt_captured_at
         )
 
@@ -3048,6 +3131,7 @@ class PaperExecutionService:
         expected_client_id: int,
     ) -> PositionMarketExitPlan:
         require_paper_management_snapshot(snapshot)
+        require_position_market_session(snapshot)
         contract = snapshot.contract
         quantity = snapshot.position.quantity
         if (
@@ -3132,6 +3216,7 @@ class PaperExecutionService:
         snapshot: BrokerSnapshot, plan: PositionMarketExitPlan
     ) -> None:
         require_paper_management_snapshot(snapshot)
+        require_position_market_session(snapshot)
         if snapshot.connection_epoch <= 0 or snapshot.errors:
             raise ExecutionBlocked("a valid, error-free broker capture is required")
         if not snapshot.executions_complete or not snapshot.completed_orders_complete:
@@ -3258,6 +3343,7 @@ class PaperExecutionService:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> SubmissionReceipt:
         """Send once after every reviewed pair has been cancelled and re-observed."""
         from .trailing import plan_entire_position
@@ -3266,6 +3352,14 @@ class PaperExecutionService:
         self.verify_trailing_baseline(snapshot, plan)
         if plan.candidates and snapshot.selected.account != plan.candidates[0].account:
             raise ExecutionBlocked("the account changed during conversion")
+        reviewed_order_ids = {
+            order_id
+            for candidate in plan.candidates
+            if candidate.client_id == client_id
+            for order_id in (candidate.target_order_id, candidate.stop_order_id)
+        }
+        if not confirmed_cancelled_order_ids <= reviewed_order_ids:
+            raise ExecutionBlocked("a confirmed cancellation is outside the review")
         for candidate in plan.candidates:
             ids = {candidate.target_perm_id, candidate.stop_perm_id}
             if any(order.perm_id in ids for order in snapshot.working_orders):
@@ -3299,6 +3393,7 @@ class PaperExecutionService:
                 port=port,
                 client_id=client_id,
                 timeout_seconds=timeout_seconds,
+                confirmed_cancelled_order_ids=confirmed_cancelled_order_ids,
             )
             order_ids = tuple(int(value) for value in result.order_ids)
             perm_ids = tuple(int(value) for value in result.perm_ids)
@@ -3727,6 +3822,7 @@ class PaperExecutionService:
         port: int,
         client_id: int,
         timeout_seconds: float,
+        confirmed_cancelled_order_ids: frozenset[int] = frozenset(),
     ) -> SubmissionReceipt:
         """Cancel one re-verified app-owned bracket without replacing it.
 
@@ -3769,6 +3865,7 @@ class PaperExecutionService:
                 port=port,
                 client_id=client_id,
                 timeout_seconds=timeout_seconds,
+                confirmed_cancelled_order_ids=confirmed_cancelled_order_ids,
             )
             order_ids = tuple(sorted(int(value) for value in result.order_ids))
             if order_ids != expected_order_ids:

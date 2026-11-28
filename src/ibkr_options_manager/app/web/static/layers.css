@@ -443,7 +443,15 @@
   .layer-row-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .layer-row-grid > :first-child { grid-column: 1 / -1; }
   .layer-row-grid > :nth-child(5),
-  .market-layer-row > :last-child { justify-self: end; }
+  .market-layer-row > :nth-child(4) { justify-self: end; }
+  .market-layer-row .sold-layer-badge {
+    width: max-content;
+    flex-wrap: wrap;
+    justify-content: center;
+    gap: 0.25rem 0.75rem;
+    text-align: center;
+    white-space: normal;
+  }
 }
 @container (max-width: 20rem) {
   .layer-row-grid { grid-template-columns: minmax(0, 1fr); }

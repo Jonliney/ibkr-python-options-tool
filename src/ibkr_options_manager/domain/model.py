@@ -140,6 +140,8 @@ class BrokerSnapshot:
     executions_complete: bool = False
     completed_orders: tuple[ObservedCompletedOrder, ...] = ()
     completed_orders_complete: bool = False
+    liquid_hours: str = ""
+    hours_time_zone: str = ""
 
 
 @dataclass(frozen=True, slots=True)

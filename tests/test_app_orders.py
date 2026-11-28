@@ -1,6 +1,7 @@
 import json
 import re
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from pathlib import Path
 from time import monotonic
@@ -30,6 +31,7 @@ from ibkr_options_manager.app.web.surface import (
 from ibkr_options_manager.broker import SnapshotRequest
 from ibkr_options_manager.broker.execution import PaperSubmission
 from ibkr_options_manager.domain import (
+    ObservedCompletedOrder,
     ObservedExecution,
     PriceBand,
     WorkingOrder,
@@ -1053,15 +1055,15 @@ def test_active_layers_show_complete_reconciled_lmt_stop_pairs() -> None:
     assert 'aria-label="Raise stops to B/E"' in header
     assert re.search(r'<button[^>]*type="button"[^>]*data-move-stops-to-be', header)
     assert 'aria-label="Cancel all exits"' in header
-    assert 'aria-label="Sell all brackets now"' in header
+    assert 'aria-label="Exit now"' in header
     assert 'data-orientation="vertical"' in header
     assert "data-trail-split-separator" in header
-    assert 'form="active-form" name="action" value="market-exit-selected"' in header
+    assert 'name="action" value="market-exit-selected"' in header
     assert 'form="active-form" name="action" value="cancel-all-active"' in header
     assert (
         header.index('aria-label="Raise stops to B/E"')
         < header.index('aria-label="Cancel all exits"')
-        < header.index('aria-label="Sell all brackets now"')
+        < header.index('aria-label="Exit now"')
         < header.index('aria-label="Set a trailing exit for this position"')
         < header.index("data-trail-split-separator")
         < header.index('aria-label="Split draft layer quantities"')
@@ -3705,7 +3707,7 @@ def test_sell_all_review_estimates_entire_position_at_bid(tmp_path, monkeypatch,
         "Sells the entire held position, including contracts without brackets."
         not in page
     )
-    assert "Sell all brackets now" in page
+    assert "Exit now" in page
     assert "Entire held position</span>" not in page
     projection = to_xml(workbench._outcome_projection(workbench._projection_state()))
     expected = (bid - plan.basis) * plan.contract.multiplier * plan.quantity
@@ -3892,6 +3894,8 @@ def test_sell_all_review_and_confirm_accept_new_capture_counters(
 def test_multi_bracket_exit_keeps_lease_and_reports_partial_failure(
     tmp_path, monkeypatch, failure, exit_kind
 ):
+    from ibkr_options_manager.broker.ibkr import _build_capture_app
+    from ibkr_options_manager.ibkr_probe import _IbapiImports
     from ibkr_options_manager.order_observation import _slot, borrow_client
 
     workbench = _trailing_scenario_workbench(tmp_path, "convert")
@@ -3946,16 +3950,29 @@ def test_multi_bracket_exit_keeps_lease_and_reports_partial_failure(
     original_capture = broker.capture
     reads = 0
 
+    class Wrapper:
+        pass
+
+    class Client:
+        def __init__(self, _wrapper):
+            pass
+
     def capture(request):
         nonlocal reads
         with borrow_client("127.0.0.1", 7497, 17):
             result = original_capture(request)
             if isinstance(request, SnapshotRequest):
                 reads += 1
-                if exit_kind == "market" and reads <= 4:
-                    assert getattr(request, "confirmed_cancelled_order_ids", ()) == (
-                        frozenset(entry.order_ids[: 2 * (reads - 1)])
+                if 2 <= reads <= 4:
+                    callback = _build_capture_app(
+                        _IbapiImports(Client, Wrapper, object, object)
                     )
+                    callback.confirmed_cancelled_order_ids = (
+                        request.confirmed_cancelled_order_ids
+                    )
+                    for order_id in entry.order_ids[: 2 * (reads - 1)]:
+                        callback.error(order_id, 202, "Order Canceled - reason:")
+                    result = replace(result, errors=(*result.errors, *callback.errors))
                 if (failure == "snapshot" and reads == 3) or (
                     failure == "final-snapshot" and reads == 4
                 ):
@@ -3986,6 +4003,8 @@ def test_multi_bracket_exit_keeps_lease_and_reports_partial_failure(
     def market(*args, **kwargs):
         markets.append(args[1].quantity)
         assert handoffs == ["pause"]
+        if exit_kind == "trail":
+            assert kwargs["confirmed_cancelled_order_ids"] == frozenset(entry.order_ids)
         if failure == "ack":
             raise ExecutionOutcomeUnknown("synthetic lost exit acknowledgement")
         return original_market(*args, **kwargs)
@@ -4341,6 +4360,150 @@ def test_market_layer_shows_acknowledged_order_and_cancel_race(
     else:
         assert 'data-layer-state="cancelled-market"' in result.text
         assert workbench._market_entries()[0].state == "CANCELLED_CONFIRMED"
+
+
+@pytest.mark.parametrize("partial", [False, True])
+def test_market_order_cancelled_in_tws_matches_other_cancelled_rows(
+    tmp_path, monkeypatch, partial
+):
+    workbench = _trailing_scenario_workbench(tmp_path, "convert")
+    client = TestClient(workbench.app)
+    for action in (
+        "market-exit-selected",
+        "active-action-execute",
+        "position-exit-confirm",
+    ):
+        client.post(workbench.path + "action", data={"action": action})
+    service = workbench._paper_execution
+    assert service is not None
+    entry = workbench._market_entries()[0]
+    snapshot = workbench._view_model.latest_snapshot()
+    assert snapshot is not None
+    order = next(o for o in snapshot.working_orders if o.order_type == "MKT")
+    cancelled = replace(
+        snapshot,
+        working_orders=(),
+        completed_orders=(
+            ObservedCompletedOrder(
+                entry.account,
+                entry.con_id,
+                order.perm_id,
+                order.order_id,
+                order.client_id,
+                "SELL",
+                "MKT",
+                "",
+                "Cancelled",
+            ),
+        ),
+        executions=(
+            ObservedExecution(
+                exec_id="market.partial",
+                account=entry.account,
+                con_id=entry.con_id,
+                perm_id=order.perm_id,
+                side="SLD",
+                quantity=Decimal("1"),
+                price=Decimal("9.11"),
+                time="now",
+            ),
+        )
+        if partial
+        else (),
+    )
+    service.record_market_outcomes(cancelled)
+    assert workbench._market_entries()[0].state == "CANCELLED_CONFIRMED"
+    monkeypatch.setattr(workbench._view_model, "latest_snapshot", lambda: cancelled)
+    monkeypatch.setattr(
+        service._transport,
+        "cancel_market",
+        lambda *_a, **_kw: pytest.fail("broker write"),
+    )
+    page = client.get(workbench.path).text
+    assert 'data-layer-state="cancelled-market"' in page
+    assert 'market-layer-row sold-layer-row' in page
+    assert 'data-result-tone="cancelled"' in page
+    badge_text = (
+        "1 filled; remainder cancelled" if partial else "Market order cancelled"
+    )
+    assert badge_text in page
+    assert "Remove cancelled market order" in page
+    assert "Cancel this active market order" not in page
+
+    action = (
+        f"dismiss-cancelled-market:{entry.fingerprint}:{entry.snapshot_captured_at}"
+    )
+    hidden = client.post(workbench.path + "action", data={"action": action})
+    assert 'data-layer-state="cancelled-market"' not in hidden.text
+    restored = ExecutionJournal(service._journal._path).find(entry.fingerprint)
+    assert restored is not None and restored.hidden_from_workspace
+    assert restored.perm_ids == entry.perm_ids
+    assert len(restored.fills) == int(partial)
+
+    monkeypatch.setattr(workbench._view_model, "latest_snapshot", lambda: snapshot)
+    assert 'data-layer-state="market"' in client.get(workbench.path).text
+
+
+def test_exit_now_is_available_for_a_position_without_working_exits(tmp_path):
+    workbench = _trailing_scenario_workbench(tmp_path, "standard")
+    snapshot = workbench._view_model.latest_snapshot()
+    assert snapshot is not None and snapshot.position.quantity > 0
+    assert all(order.key != snapshot.selected for order in snapshot.working_orders)
+    client = TestClient(workbench.app)
+    page = client.get(workbench.path).text
+    exit_button = re.search(
+        r'<form[^>]*method="post"[^>]*>(?:(?!</form>).)*'
+        r'<button[^>]+value="market-exit-selected"[^>]+aria-label="Exit now"[^>]*>'
+        r'(.*?)</button>',
+        page,
+        flags=re.S,
+    )
+    assert exit_button is not None
+    assert "Exit now" not in exit_button[1]
+    response = client.post(
+        workbench.path + "action", data={"action": "market-exit-selected"}
+    )
+    assert 'value="active-action-execute"' in response.text
+    assert "SELL MKT" in response.text
+    plan = workbench._armed_position_exit
+    assert plan is not None and not plan.pairs and plan.trail is None
+    assert plan.quantity == snapshot.position.quantity
+    assert not workbench._market_entries()
+
+
+def test_position_exit_stops_before_cancelling_at_session_end(tmp_path, monkeypatch):
+    workbench = _trailing_scenario_workbench(tmp_path, "working-trail")
+    baseline = workbench._view_model.latest_snapshot()
+    assert baseline is not None
+    regular = replace(
+        baseline,
+        contract=replace(baseline.contract, trading_class="XSP"),
+        server_time=int(datetime(2026, 11, 24, 20, 30, tzinfo=UTC).timestamp()),
+        liquid_hours="20261124:0930-1615",
+        hours_time_zone="America/New_York",
+    )
+    after_close = replace(
+        regular, server_time=int(datetime(2026, 11, 24, 21, 15, tzinfo=UTC).timestamp())
+    )
+    service = workbench._paper_execution
+    assert service is not None
+    workbench._armed_position_exit = service.prepare_position_market_exit(
+        regular,
+        target_perm_ids=(),
+        expected_client_id=workbench._settings.client_id,
+    )
+    workbench._active_action_verified = True
+    workbench._armed_execution_deadline = monotonic() + 10
+    monkeypatch.setattr(
+        workbench, "_position_exit_snapshot_locked", lambda **_: after_close
+    )
+
+    workbench._confirm_position_exit_locked()
+
+    assert "regular trading hours" in workbench._message
+    assert "0 of 1 exits confirmed cancelled" in workbench._message
+    assert workbench._trailing_entries()[0].state == "SUBMITTED"
+    assert not workbench._market_entries()
 
 
 def test_filled_market_layer_shows_actual_fill_and_closed_position_history(

@@ -1,4 +1,5 @@
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 
@@ -71,6 +72,47 @@ def test_market_submission_records_quantity_before_transport(tmp_path):
     )[0]
     assert restored.market_quantity == 2
     assert restored.perm_ids == (901,)
+
+
+@pytest.mark.parametrize(
+    ("hours", "regular"),
+    [
+        ("20261124:0830-20261124:1515", True),
+        ("20261124:0830-1515", True),
+        ("20261124:0830-20261124:1200", False),
+        ("20261124:CLOSED", False),
+        ("20261124:malformed", None),
+        ("20261123:0830-1515", None),
+    ],
+)
+def test_xsp_market_exit_checks_contract_regular_session(tmp_path, hours, regular):
+    service = PaperExecutionService(
+        SimpleNamespace(), ExecutionJournal(tmp_path / "market.json")
+    )
+    baseline = _trailing_snapshot()
+    snapshot = replace(
+        baseline,
+        contract=replace(baseline.contract, trading_class="XSP"),
+        server_time=int(datetime(2026, 11, 24, 20, 30, tzinfo=UTC).timestamp()),
+        liquid_hours=hours,
+    )
+    if regular:
+        plan = service.prepare_position_market_exit(
+            snapshot, target_perm_ids=(), expected_client_id=17
+        )
+        close = int(datetime(2026, 11, 24, 21, 15, tzinfo=UTC).timestamp())
+        with pytest.raises(ExecutionBlocked, match="regular trading hours"):
+            service.verify_position_exit_baseline(
+                replace(snapshot, server_time=close), plan
+            )
+    else:
+        message = (
+            "could not be verified" if regular is None else "regular trading hours"
+        )
+        with pytest.raises(ExecutionBlocked, match=message):
+            service.prepare_position_market_exit(
+                snapshot, target_perm_ids=(), expected_client_id=17
+            )
 
 
 @pytest.mark.parametrize(

@@ -84,7 +84,7 @@ from ...execution import (
     submission_pair_matches_plan,
 )
 from ...journal import JournalRow, load_journal
-from ...market_outcome import classify_market
+from ...market_outcome import classify_market, market_snapshot_is_current
 from ...observation import ObservationSettings, PositionObserver
 from ...order_observation import OrderObserver, borrow_client
 from ...price_update_trace import record_price_update_event
@@ -172,6 +172,7 @@ class _ActionNotice:
     title: str
     description: str
     variant: str
+    dismiss_on_click_away: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -1150,8 +1151,10 @@ class StarUIWorkbench:
                 self._verify_management_locked(values)
             elif action.startswith("dismiss-cancelled:"):
                 self._dismiss_cancelled_layer_locked(action)
-            elif action.startswith("dismiss-cancelled-trail:"):
-                self._dismiss_cancelled_trailing_locked(action)
+            elif action.startswith(
+                ("dismiss-cancelled-trail:", "dismiss-cancelled-market:")
+            ):
+                self._dismiss_cancelled_exit_locked(action)
             elif action == "cancel-staged":
                 self._disarm_execution_locked()
                 self._set_review_status_locked(
@@ -1881,6 +1884,7 @@ class StarUIWorkbench:
             return
         service = self._paper_execution
         cancelled = 0
+        confirmed_cancelled_order_ids: set[int] = set()
         submission_attempted = False
         phase = "starting"
         run_id = uuid4().hex
@@ -1903,7 +1907,8 @@ class StarUIWorkbench:
             trace("trailing_conversion_snapshot_start", bracket_number=bracket_number)
             try:
                 snapshot = self._position_exit_snapshot_locked(
-                    include_quote=bracket_number is None
+                    include_quote=bracket_number is None,
+                    confirmed_cancelled_order_ids=frozenset(confirmed_cancelled_order_ids),
                 )
                 trace(
                     "trailing_conversion_snapshot_complete",
@@ -1961,9 +1966,13 @@ class StarUIWorkbench:
                             port=self._settings.port,
                             client_id=self._settings.client_id,
                             timeout_seconds=self._settings.timeout_seconds,
+                            confirmed_cancelled_order_ids=frozenset(confirmed_cancelled_order_ids),
                         )
                     finally:
                         current_cancellation_context.reset(token)
+                    confirmed_cancelled_order_ids.update(
+                        (candidate.target_order_id, candidate.stop_order_id)
+                    )
                     cancelled += 1
                     trace(
                         "trailing_conversion_cancel_complete", bracket_number=index + 1
@@ -1990,6 +1999,7 @@ class StarUIWorkbench:
                     port=self._settings.port,
                     client_id=self._settings.client_id,
                     timeout_seconds=self._settings.timeout_seconds,
+                    confirmed_cancelled_order_ids=frozenset(confirmed_cancelled_order_ids),
                 )
                 trace("trailing_conversion_acknowledged")
                 phase = "after_trail"
@@ -2016,8 +2026,9 @@ class StarUIWorkbench:
                 f"Trailing exit stopped: {summary} {reason}. Check TWS and refresh."
             )
             if cancelled or submission_attempted:
+                unit = "contract" if plan.position_quantity == 1 else "contracts"
                 self._protection_change_message = (
-                    f"{summary} Last verified: {plan.position_quantity} held contracts. "
+                    f"{summary} Last verified: {plan.position_quantity} {unit} held. "
                     "Check current protection in TWS and refresh."
                 )
             trace(
@@ -2781,11 +2792,11 @@ class StarUIWorkbench:
             self._message = f"Cancelled row could not be removed: {error}"
             return
 
-    def _dismiss_cancelled_trailing_locked(self, action: str) -> None:
+    def _dismiss_cancelled_exit_locked(self, action: str) -> None:
         if self._paper_execution is None or self._selected_con_id is None:
             self._message = "Select a position before removing a cancelled row."
             return
-        identity = action.removeprefix("dismiss-cancelled-trail:")
+        kind, _, identity = action.partition(":")
         fingerprint, separator, captured_at = identity.rpartition(":")
         snapshot = self._view_model.latest_snapshot()
         if (
@@ -2796,9 +2807,12 @@ class StarUIWorkbench:
             self._message = "Refresh the selected position before removing this row."
             return
         try:
-            self._paper_execution.dismiss_cancelled_trailing(
-                snapshot, fingerprint, captured_at
+            dismiss = (
+                self._paper_execution.dismiss_cancelled_market
+                if kind == "dismiss-cancelled-market"
+                else self._paper_execution.dismiss_cancelled_trailing
             )
+            dismiss(snapshot, fingerprint, captured_at)
         except ExecutionBlocked as error:
             self._message = f"Cancelled row could not be removed: {error}"
 
@@ -2854,8 +2868,12 @@ class StarUIWorkbench:
         except ExecutionBlocked as error:
             self._message = f"Position exit blocked: {error}"
             return
+        plan = self._armed_position_exit
         self._set_review_status_locked(
-            "Review cancellation of all app-owned exits and one market sell for the entire held position."
+            "Review cancellation of all app-owned exits and one market sell for the "
+            "entire held position."
+            if plan.pairs or plan.trail is not None
+            else "Review one market sell for the entire held position."
         )
 
     def _confirm_position_exit_locked(self) -> None:
@@ -2944,6 +2962,7 @@ class StarUIWorkbench:
                             port=self._settings.port,
                             client_id=self._settings.client_id,
                             timeout_seconds=self._settings.timeout_seconds,
+                            confirmed_cancelled_order_ids=frozenset(confirmed_cancelled_order_ids),
                         )
                     finally:
                         current_cancellation_context.reset(cancellation_token)
@@ -3014,10 +3033,12 @@ class StarUIWorkbench:
                 if market_attempted
                 else "Market sell was not submitted."
             )
+            if phase == "cancel_trail":
+                summary += " The trail cancellation status is unconfirmed."
             self._message = (
                 f"Position exit stopped: {summary} {reason}. Check TWS and refresh."
             )
-            if cancelled or market_attempted:
+            if cancelled or market_attempted or phase == "cancel_trail":
                 unit = "contract" if plan.quantity == 1 else "contracts"
                 self._protection_change_message = (
                     f"{summary} Last verified: {plan.quantity} {unit} held. "
@@ -4129,7 +4150,7 @@ class StarUIWorkbench:
                     cls="journal-management",
                 ),
                 closed_review,
-                cls="grid h-[calc(100vh-3.5rem)] min-h-0 grid-cols-[16rem_minmax(0,1fr)_19rem] overflow-hidden border-t border-border",
+                cls="journal-position-layout",
             )
         elif (
             state.status is UiStatus.READY
@@ -4156,7 +4177,7 @@ class StarUIWorkbench:
                     cls="journal-management",
                 ),
                 self._review(projection),
-                cls="grid h-[calc(100vh-3.5rem)] min-h-0 grid-cols-[16rem_minmax(0,1fr)_19rem] overflow-hidden border-t border-border",
+                cls="journal-position-layout",
             )
         return Div(
             Script(_projection_script(projection[2])),
@@ -4276,7 +4297,7 @@ class StarUIWorkbench:
             self._header(),
             self._feedback_component("connection"),
             app_navigation(self.path, self._main_view),
-            content,
+            Div(content, cls="journal-view"),
             self._launch_connection_dialog(),
             self._submission_review_dialog(),
             recovery_dialog,
@@ -4406,7 +4427,7 @@ class StarUIWorkbench:
                 cls="max-w-lg",
             ),
             data_empty_positions=True,
-            cls="flex h-[calc(100vh-3.5rem)] items-center justify-center border-t border-border px-6",
+            cls="flex min-h-0 flex-1 items-center justify-center px-6",
         )
 
     def _feedback_component(self, scope: str) -> Any:
@@ -4432,6 +4453,11 @@ class StarUIWorkbench:
             aria_live="assertive",
             data_action_feedback=scope,
             data_feedback_tone=notice.variant,
+            data_dismiss_feedback=(
+                f"{self.session_token}:{self._feedback_revision}"
+                if notice.dismiss_on_click_away
+                else None
+            ),
             cls="action-feedback",
         )
 
@@ -4853,9 +4879,9 @@ class StarUIWorkbench:
                 realized += summary.realized_pnl
             has_recorded_fill = has_recorded_fill or bool(entry.fills)
         for entry in self._market_entries(con_id):
-            rows.append(
-                self._market_layer_row(len(rows) + 1, entry, closed_position=True)
-            )
+            row = self._market_layer_row(len(rows) + 1, entry, closed_position=True)
+            if row is not None:
+                rows.append(row)
             market_outcome = classify_market(entry, None)
             if market_outcome.status != "FILLED" or market_outcome.realized_pnl is None:
                 pnl_verified = False
@@ -5593,6 +5619,29 @@ class StarUIWorkbench:
                 facts,
                 cls="position-analysis-header",
             )
+        exit_control = Form(
+            Tooltip(
+                TooltipTrigger(
+                    Button(
+                        Icon("lucide:log-out", cls="size-4", aria_hidden="true"),
+                        variant="outline",
+                        size="icon",
+                        type="submit",
+                        name="action",
+                        value="market-exit-selected",
+                        aria_label="Exit now",
+                        disabled=self._paper_execution is None
+                        or bool(self._armed_price_updates)
+                        or self._armed_position_exit is not None
+                        or self._armed_trailing_change is not None,
+                    ),
+                    delay_duration=250,
+                ),
+                TooltipContent("Exit now"),
+            ),
+            action=f"{self.path}action",
+            method="post",
+        )
         actions = Div(
             Div(
                 Div(
@@ -5656,36 +5705,17 @@ class StarUIWorkbench:
                         ),
                         TooltipContent("Cancel all exits and keep the contracts"),
                     ),
-                    Tooltip(
-                        TooltipTrigger(
-                            Button(
-                                Icon(
-                                    "lucide:log-out",
-                                    cls="size-4",
-                                    aria_hidden="true",
-                                ),
-                                variant="outline",
-                                size="icon",
-                                type="submit",
-                                form="active-form",
-                                name="action",
-                                value="market-exit-selected",
-                                aria_label="Sell all brackets now",
-                                disabled=self._paper_execution is None
-                                or bool(self._armed_price_updates)
-                                or self._armed_position_exit is not None
-                                or self._armed_trailing_change is not None,
-                            ),
-                            delay_duration=250,
-                        ),
-                        TooltipContent("Sell all brackets now"),
-                    ),
+                    exit_control,
                     self._trailing_conversion_dialog() if active_pairs else None,
                     cls="flex items-center gap-2",
                 )
                 if active_pairs or working_trails
                 else None,
-                self._trailing_conversion_dialog()
+                Div(
+                    exit_control,
+                    self._trailing_conversion_dialog(),
+                    cls="flex items-center gap-2",
+                )
                 if not active_pairs
                 and not working_trails
                 and selected_snapshot is not None
@@ -6761,6 +6791,9 @@ class StarUIWorkbench:
         filled = outcome.filled_quantity
         sold = outcome.status == "FILLED"
         cancelled = outcome.status == "CANCELLED"
+        current = snapshot is not None and market_snapshot_is_current(entry, snapshot)
+        if cancelled and entry.hidden_from_workspace and (current or closed_position):
+            return None
         working = (
             outcome.status in {"WORKING", "PARTIAL"}
             and order is not None
@@ -6799,6 +6832,24 @@ class StarUIWorkbench:
         )
         cancel_control = (
             _button_tooltip(
+                Button(
+                    Icon("lucide:trash-2", cls="size-4", aria_hidden="true"),
+                    variant="outline",
+                    size="icon",
+                    type="submit",
+                    name="action",
+                    value=(
+                        f"dismiss-cancelled-market:{entry.fingerprint}:"
+                        f"{entry.snapshot_captured_at}"
+                    ),
+                    aria_label=f"Remove cancelled market order {index} from view",
+                    disabled=not current,
+                    cls="relative z-[3] mt-5",
+                ),
+                "Remove this cancelled layer from view",
+            )
+            if cancelled and not closed_position
+            else _button_tooltip(
                 Button(
                     Icon("lucide:trash-2", cls="size-4", aria_hidden="true"),
                     variant="outline",
@@ -6849,13 +6900,30 @@ class StarUIWorkbench:
                 input_id=f"market-quantity-{index}",
             ),
             cancel_control,
+            Div(
+                Span("CANCELLED", cls="sold-layer-status"),
+                Span(
+                    f"{filled:f} filled; remainder cancelled"
+                    if filled
+                    else "Market order cancelled",
+                    cls="sold-layer-result",
+                ),
+                cls="sold-layer-badge",
+            )
+            if cancelled
+            else None,
             data_layer_state="sold-market"
             if sold
             else "cancelled-market"
             if cancelled
             else "market",
+            data_result_tone="cancelled" if cancelled else None,
             data_market_perm_id=entry.perm_ids[0] if entry.perm_ids else "",
-            cls="layer-row-grid items-start gap-3 border-t border-border py-4 first:border-t-0 market-layer-row",
+            cls=(
+                "layer-row-grid items-start gap-3 border-t border-border py-4 "
+                "first:border-t-0 market-layer-row"
+                + (" sold-layer-row" if cancelled else "")
+            ),
         )
 
     def _arm_market_cancellation_locked(self, action: str) -> None:
@@ -7277,7 +7345,9 @@ class StarUIWorkbench:
                 rows.append(self._trailing_layer_row(len(rows) + 1, entry))
 
         for entry in self._market_entries():
-            rows.append(self._market_layer_row(len(rows) + 1, entry))
+            row = self._market_layer_row(len(rows) + 1, entry)
+            if row is not None:
+                rows.append(row)
 
         return Form(
             ScrollArea(
@@ -9165,6 +9235,7 @@ class StarUIWorkbench:
                 ),
             )
         if self._armed_position_exit is not None:
+            plan = self._armed_position_exit
             return self._staged_action_controls(
                 confirm_action="position-exit-confirm",
                 busy_text="Exiting…",
@@ -9172,6 +9243,11 @@ class StarUIWorkbench:
                     "Exit entire position",
                     (
                         "Confirm cancels all reviewed app-owned exits, verifies the position and fills again, then submits one market sell for all held contracts. The fill price is not guaranteed.",
+                    )
+                    if plan.pairs or plan.trail is not None
+                    else (
+                        "Confirm verifies the position and fills again, then submits "
+                        "one market sell for all held contracts. The fill price is not guaranteed.",
                     ),
                 ),
             )
@@ -11934,6 +12010,13 @@ def _action_notice(message: str) -> _ActionNotice | None:
     """Notify only when a problem needs attention; successes are explicit."""
     normalized = " ".join(message.split())
     lowered = normalized.lower()
+    if lowered.startswith("position exit blocked:"):
+        return _ActionNotice(
+            "Couldn't complete this action",
+            normalized.partition(":")[2].strip(),
+            "error",
+            dismiss_on_click_away=True,
+        )
     if lowered.startswith("trailing exit stopped:"):
         return _ActionNotice(
             "Trailing exit stopped", normalized.partition(":")[2].strip(), "error"
@@ -12065,9 +12148,26 @@ def _management_scroll_script() -> str:
 
 
 def _local_feedback_script() -> str:
-    """Settle routine acknowledgements without timers on warnings or errors."""
+    """Settle acknowledgements and dismiss blocked exit notices on click-away."""
     return """
     (() => {
+      const notice = document.querySelector('[data-dismiss-feedback]');
+      if (notice) {
+        const key = 'dismissed-action-feedback';
+        const revision = notice.dataset.dismissFeedback;
+        try {
+          if (sessionStorage.getItem(key) === revision) notice.remove();
+        } catch (_) { /* Storage is optional. */ }
+        if (notice.isConnected) {
+          const dismiss = (event) => {
+            if (notice.contains(event.target)) return;
+            notice.remove();
+            document.removeEventListener('click', dismiss, true);
+            try { sessionStorage.setItem(key, revision); } catch (_) {}
+          };
+          document.addEventListener('click', dismiss, true);
+        }
+      }
       document.querySelectorAll('[data-order-completion]').forEach(button => {
         const completion = button.dataset.orderCompletion;
         window.setTimeout(() => {

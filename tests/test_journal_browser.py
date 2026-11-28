@@ -32,6 +32,7 @@ def test_journal_views_render_at_desktop_and_minimum_size(tmp_path):
     analysis_widths = {}
     analysis_header_bounds = {}
     management_header_bounds = {}
+    dashboard_view_bounds = {}
     try:
         for name, action in (
             ("dashboard", {"action": "show-dashboard"}),
@@ -62,6 +63,13 @@ def test_journal_views_render_at_desktop_and_minimum_size(tmp_path):
                         view.page().runJavaScript(
                             """JSON.stringify({
                             overflow: document.documentElement.scrollWidth > innerWidth,
+                            viewBounds: ['.journal-app-navigation', '.journal-view'].map(
+                              selector => {
+                                const {top, bottom} = document.querySelector(selector)
+                                  .getBoundingClientRect();
+                                return {top, bottom};
+                              }
+                            ),
                             chart: Array.from(document.querySelectorAll(
                               '.journal-equity-chart,.journal-price-chart'
                             )).every(e => e.getBoundingClientRect().width > 0),
@@ -139,6 +147,10 @@ def test_journal_views_render_at_desktop_and_minimum_size(tmp_path):
                 assert observations[0]["analysis"] == name.startswith("analysis")
                 assert observations[0]["positionHierarchy"]
                 assert observations[0]["analysisSidebar"] == name.startswith("analysis")
+                if name == "dashboard":
+                    dashboard_view_bounds[width] = observations[0]["viewBounds"]
+                else:
+                    assert observations[0]["viewBounds"] == dashboard_view_bounds[width]
                 if name.startswith("analysis"):
                     analysis_widths[width] = observations[0]["workspaceWidth"]
                     if name == "analysis":
@@ -202,7 +214,16 @@ def test_active_position_opens_management(tmp_path):
         workbench.close()
 
 
-def test_equity_points_pointer_keyboard_and_resize(tmp_path):
+def test_equity_points_pointer_keyboard_and_resize(tmp_path, monkeypatch):
+    from ibkr_options_manager.app.web import journal_view
+
+    equity_chart = journal_view._equity_chart
+
+    def chart_at_demo_close(rows, *, currency, as_of):
+        latest = max(row.exit_at for row in rows if row.exit_at is not None)
+        return equity_chart(rows, currency=currency, as_of=latest + 86400)
+
+    monkeypatch.setattr(journal_view, "_equity_chart", chart_at_demo_close)
     workbench = _demo_workbench()
     workbench.load_demo_data()
     client = TestClient(workbench.app)
@@ -233,7 +254,8 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
                     clientX:box.right-12, clientY:box.top+100, bubbles:true
                   }));
                   const pointer = root.querySelector('[data-equity-tooltip]')
-                    .textContent.includes('788.50');
+                    .textContent.includes('788.50')
+                    && root.querySelector('[data-day-trades]').disabled;
                   points[points.length-1].focus();
                   points[points.length-1].dispatchEvent(new KeyboardEvent(
                     'keydown', {key:'ArrowLeft', bubbles:true}));
@@ -250,6 +272,8 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
                     .children[2].getBoundingClientRect();
                   const spacing = totalValue.getBoundingClientRect().left
                     - label.right >= 30;
+                  const tradePoint = points.findLast(p => p.dataset.dayTone === 'journal-positive');
+                  tradePoint.focus();
                   const positive = dayValue.classList.contains('journal-positive')
                     && dayValue.textContent.startsWith('+');
                   const negativePoint = points.find(p =>
@@ -257,19 +281,19 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
                   negativePoint.focus();
                   const negative = dayValue.classList.contains('journal-negative')
                     && dayValue.textContent.startsWith('-');
-                  points[points.length-2].focus();
+                  tradePoint.focus();
                   const section = root.closest('.journal-equity-section');
                   const fullHeight = box.height > 300 && Math.abs(rootBox.bottom -
                     (section.getBoundingClientRect().bottom -
                     parseFloat(getComputedStyle(section).paddingBottom))) < 2;
                   const tooltipFits = !tooltip.hidden && tipBox.left >= rootBox.left
                     && tipBox.right <= rootBox.right + 1;
-                  points[points.length-2].dispatchEvent(new KeyboardEvent(
+                  tradePoint.dispatchEvent(new KeyboardEvent(
                     'keydown', {key:'Escape', bubbles:true}));
                   const dismissed = tooltip.hidden;
-                  points[points.length-2].dispatchEvent(new MouseEvent('click'));
+                  tradePoint.dispatchEvent(new MouseEvent('click'));
                   const reopened = !tooltip.hidden;
-                  const day = points[points.length-2].dataset.day;
+                  const day = tradePoint.dataset.day;
                   root.querySelector('[data-day-trades]').click();
                   const history = [...document.querySelectorAll('[data-history-day]')];
                   const visible = history.filter(row => !row.hidden);
@@ -280,7 +304,7 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
                   const filterShown = !clear.hidden;
                   clear.click();
                   const cleared = clear.hidden && history.every(row => !row.hidden);
-                  points[points.length-2].focus();
+                  tradePoint.focus();
                   const last = points[points.length-1];
                   const width = Math.abs(Number(last.getAttribute('cx'))
                     - (box.width-12)) < 1;
@@ -322,13 +346,7 @@ def test_equity_points_pointer_keyboard_and_resize(tmp_path):
         )
         assert seen[0]["tooltipFits"] and seen[0]["dismissed"] and seen[0]["reopened"]
         assert seen[0]["filtered"] and seen[0]["filterShown"] and seen[0]["cleared"]
-        assert seen[0]["count"] == len(
-            {
-                r.exit_at // 86400
-                for r in workbench._journal_rows()
-                if r.exit_at is not None and r.realized_pnl is not None
-            }
-        )
+        assert seen[0]["count"] == 30
         view.resize(1120, 920)
         resize_loop = QEventLoop()
         resize_seen = []

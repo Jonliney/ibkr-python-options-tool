@@ -260,8 +260,11 @@ automatically retries the trailing submission.
 Conversion holds one client lease through the entire cancellation, submission
 and acknowledgement-refresh sequence, keeping the order listener paused rather
 than reconnecting it between every bounded read and write. All fresh checks
-remain in place, including a fresh bid for the final trailing plan. A stopped
-conversion reports confirmed bracket cancellations, the underlying read or
+remain in place, including a fresh bid for the final trailing plan. Later
+connections in the conversion tolerate a replayed TWS code `202` only for
+the exact order IDs whose cancellation this conversion already confirmed.
+An unrelated cancellation notice or a reused trailing order ID blocks the send.
+A stopped conversion reports confirmed bracket cancellations, the underlying read or
 validation failure, and whether trailing submission was attempted. If submission
 may have occurred without an acknowledgement, its status remains unconfirmed
 and the durable management lock remains. Partial conversions show a protection
@@ -706,8 +709,8 @@ bracket quantities: it reviews all app-owned exit cancellations and one market
 sell for the **entire held position**, including unassigned contracts. Row-level
 market exits keep their existing per-layer scope.
 
-The toolbar tooltip is **Sell all brackets now**. Its review retains the full
-held quantity. The market sell still includes contracts without brackets. SELL MKT
+The toolbar button is **Exit now**. It is available with or without existing
+app-owned exits. Its review retains the full held quantity. SELL MKT
 shows an approximate price at the latest usable observed bid. Projected P&L
 adds verified realised bracket P&L to `(bid - basis) * multiplier * held quantity`;
 the return uses held plus verified sold contract cost, as elsewhere in the UI.
@@ -720,9 +723,12 @@ and states that market fills may differ and additional exit fees are excluded.
 Position exit requires review, a fresh verification, and final confirmation
 within ten seconds. It checks the reviewed position quantity, basis, full
 contract, connection health, and execution IDs before each cancellation and
-again before market submission. After cancellation, no working order for the
-option may remain. The market writer reads all open orders, positions, and
-executions on its own connection before writing; a changed quantity, cost,
+again before market submission. For SPX and XSP, TWS server time must fall
+within the contract's reported regular trading hours. Missing or unverified
+hours block the action. This check runs before any cancellation. After
+cancellation, no working order for the option may remain. The market writer
+reads all open orders, positions, and executions on its own connection before
+writing; a changed quantity, cost,
 fill set, or new order prevents the sell. It requires an exact SELL MKT/GTC
 quantity acknowledgement with a positive permanent ID. Submission is durably
 reserved before the writer; rejection or incomplete acknowledgement locks
@@ -884,6 +890,13 @@ The trailing writer accepts cancellation code `202` only after sending a cancel
 for that exact order ID. It also accepts exact `Cancelled`/`ApiCancelled` status
 callbacks. A `202` for a different order, before the cancel, or during amendment
 does not confirm success; other broker errors still block completion.
+After a short callback grace period, the writer can also verify cancellation
+through bounded, read-only requests for completed API orders and same-client
+open orders. Both requests must finish. The trail must be absent from open
+orders and have a matching terminal cancellation for the permanent ID, account,
+contract and order shape verified before the write. API IDs in the completed
+record must match when supplied. Exit now still requires fresh position, fill
+and working-order verification before it can send a market sell.
 Before sending, the cancellation intent durably records its source trailing
 fingerprint, order ID and permanent ID. If its acknowledgement is lost, fresh
 complete reconciliation can complete that linked attempt when the exact source

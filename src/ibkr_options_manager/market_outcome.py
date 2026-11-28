@@ -17,6 +17,20 @@ class MarketOutcome:
     order: WorkingOrder | None = None
 
 
+def market_snapshot_is_current(entry: JournalEntry, snapshot: BrokerSnapshot) -> bool:
+    return (
+        snapshot.connected
+        and snapshot.complete
+        and snapshot.fresh
+        and snapshot.paper_account_verified
+        and not snapshot.errors
+        and snapshot.executions_complete
+        and snapshot.completed_orders_complete
+        and snapshot.selected.account == entry.account
+        and snapshot.selected.con_id == entry.con_id
+    )
+
+
 def classify_market(
     entry: JournalEntry, snapshot: BrokerSnapshot | None
 ) -> MarketOutcome:
@@ -60,18 +74,7 @@ def classify_market(
         return unknown
     if quantity > 0 and filled > quantity:
         return unknown
-    coherent = (
-        snapshot is not None
-        and snapshot.connected
-        and snapshot.complete
-        and snapshot.fresh
-        and snapshot.paper_account_verified
-        and not snapshot.errors
-        and snapshot.executions_complete
-        and snapshot.completed_orders_complete
-        and snapshot.selected.account == entry.account
-        and snapshot.selected.con_id == entry.con_id
-    )
+    coherent = snapshot is not None and market_snapshot_is_current(entry, snapshot)
     working = (
         [
             o

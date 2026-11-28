@@ -303,6 +303,8 @@ def _publish(
         ),
         server_version=capture.server_version,
         server_time=capture.server_time,
+        liquid_hours=contract.liquid_hours,
+        hours_time_zone=contract.hours_time_zone,
         captured_at=capture.captured_at,
         completion_times=capture.completion_times,
         api_read_only_observed=capture.read_only_api is not None,

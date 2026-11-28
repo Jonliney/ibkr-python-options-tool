@@ -378,8 +378,9 @@ def test_unassigned_trailing_submission_rejects_account_switch(tmp_path) -> None
 
 @pytest.mark.parametrize("with_limit", [False, True])
 @pytest.mark.parametrize("external_quantity", [0, 1])
+@pytest.mark.parametrize("notice_id", [None, 152, 153, 500])
 def test_paper_trailing_writer_sends_one_exact_order(
-    monkeypatch, with_limit, external_quantity
+    monkeypatch, with_limit, external_quantity, notice_id
 ) -> None:
     from ibkr_options_manager.broker import execution as broker_execution
 
@@ -422,6 +423,8 @@ def test_paper_trailing_writer_sends_one_exact_order(
 
         def connect(self, *_args) -> None:
             self.connected = True
+            if notice_id is not None:
+                self.wrapper.error(notice_id, 202, "Order Canceled - reason:")
             self.wrapper.nextValidId(500)
 
         def run(self) -> None:
@@ -445,14 +448,25 @@ def test_paper_trailing_writer_sends_one_exact_order(
             FakeClient, FakeWrapper, SimpleNamespace, SimpleNamespace
         ),
     )
-    result = IbkrPaperExecutionBroker().submit_trailing(
-        snapshot,
-        plan,
+    writer = IbkrPaperExecutionBroker()
+    settings = dict(
         host="127.0.0.1",
         port=7497,
         client_id=17,
         timeout_seconds=1,
+        confirmed_cancelled_order_ids=frozenset(
+            {152, 500} if notice_id == 500 else {152}
+        ),
     )
+    if notice_id in {153, 500}:
+        expected = (
+            "reqId=153 code=202" if notice_id == 153 else "distinct trailing order ID"
+        )
+        with pytest.raises(ExecutionBlocked, match=expected):
+            writer.submit_trailing(snapshot, plan, **settings)
+        assert sent == []
+        return
+    result = writer.submit_trailing(snapshot, plan, **settings)
     assert result.order_ids == (500,)
     assert result.perm_ids == (900,)
     assert len(sent) == 1
@@ -474,6 +488,7 @@ def _exercise_trailing_change(
     manual_gap_change: bool,
     prior_gap: Decimal | None,
     next_gap: Decimal | None,
+    recovery: str | None = None,
 ) -> None:
     from ibapi.const import UNSET_DOUBLE
 
@@ -509,6 +524,7 @@ def _exercise_trailing_change(
         trail_unit="percent" if trail_unit == "percent" else "dollars",
     )
     writes: list[str] = []
+    completed_requests: list[bool] = []
     order = SimpleNamespace(
         permId=900,
         clientId=17,
@@ -554,6 +570,10 @@ def _exercise_trailing_change(
             self.connected = False
 
         def reqOpenOrders(self) -> None:
+            if recovery and writes and recovery != "still-open":
+                if recovery != "missing-open-end":
+                    self.wrapper.openOrderEnd()
+                return
             if cancel_event == "early-202":
                 self.wrapper.error(500, 202, "Order Canceled")
             self.wrapper.openOrder(
@@ -564,6 +584,28 @@ def _exercise_trailing_change(
             )
             self.wrapper.orderStatus(500, "Submitted", 0, 2)
             self.wrapper.openOrderEnd()
+
+        def reqCompletedOrders(self, api_only) -> None:
+            completed_requests.append(api_only)
+            if not (
+                recovery == "absent"
+                or (recovery == "delayed" and len(completed_requests) == 1)
+            ):
+                completed_order = dict(vars(order), orderId=500)
+                if recovery == "no-api-ids":
+                    completed_order.update(orderId=0, clientId=0)
+                if recovery == "wrong-id":
+                    completed_order["orderId"] = 501
+                self.wrapper.completedOrder(
+                    SimpleNamespace(conId=snapshot.selected.con_id),
+                    SimpleNamespace(**completed_order),
+                    SimpleNamespace(
+                        status="Filled" if recovery == "filled" else "Cancelled",
+                        completedStatus="Filled" if recovery == "contradictory" else "",
+                    ),
+                )
+            if recovery != "missing-completed-end":
+                self.wrapper.completedOrdersEnd()
 
         def placeOrder(self, order_id, _contract, amended) -> None:
             writes.append("amend")
@@ -592,6 +634,8 @@ def _exercise_trailing_change(
 
     def cancel_order(app, order_id):
         writes.append("cancel")
+        if recovery:
+            return
         if reject:
             app.error(order_id, 201, "simulated rejection")
             return
@@ -609,6 +653,10 @@ def _exercise_trailing_change(
             app.orderStatus(order_id, "Cancelled", 0, 0)
 
     monkeypatch.setattr(broker_execution, "_cancel_order", cancel_order)
+    if recovery:
+        monkeypatch.setattr(
+            broker_execution, "_TRAIL_CANCEL_CHECK_INTERVAL", 0.005, raising=False
+        )
     if manual_gap_change:
         with pytest.raises(ExecutionBlocked, match="changed in TWS before write"):
             IbkrPaperExecutionBroker().change_trailing(
@@ -621,7 +669,11 @@ def _exercise_trailing_change(
             )
         assert writes == []
         return
-    if reject or (trail_unit == "wrong-ack" and not cancel):
+    if (
+        reject
+        or (trail_unit == "wrong-ack" and not cancel)
+        or recovery not in {None, "confirmed", "delayed", "no-api-ids"}
+    ):
         with pytest.raises(
             ExecutionOutcomeUnknown,
             match="simulated rejection" if reject else "did not acknowledge",
@@ -646,6 +698,8 @@ def _exercise_trailing_change(
         assert result.order_ids == (500,)
         assert result.perm_ids == (() if cancel else (900,))
     assert writes == ["cancel" if cancel else "amend"]
+    assert bool(completed_requests) == bool(recovery)
+    assert all(completed_requests)
     if not cancel:
         assert order.orderType == ("TRAIL LIMIT" if next_gap is not None else "TRAIL")
         assert (
@@ -700,6 +754,35 @@ def test_trailing_cancel_verifies_order_and_requires_acknowledgement(
         manual_gap_change=False,
         prior_gap=prior_gap,
         next_gap=None,
+    )
+
+
+@pytest.mark.parametrize(
+    "recovery",
+    [
+        "confirmed",
+        "delayed",
+        "no-api-ids",
+        "absent",
+        "wrong-id",
+        "filled",
+        "contradictory",
+        "still-open",
+        "missing-open-end",
+        "missing-completed-end",
+    ],
+)
+def test_trailing_cancel_requires_complete_exact_evidence(monkeypatch, recovery):
+    _exercise_trailing_change(
+        monkeypatch,
+        trail_unit=None,
+        cancel_event="",
+        cancel=True,
+        reject=False,
+        manual_gap_change=False,
+        prior_gap=None,
+        next_gap=None,
+        recovery=recovery,
     )
 
 
@@ -1685,6 +1768,7 @@ def test_cancel_pair_trace_records_callback_waits_without_order_identity(
             self.wrapper.orderStatus(order_id, "Cancelled")
 
         def reqOpenOrders(self) -> None:
+            self.wrapper.error(152, 202, "Order Canceled - reason:")
             self.wrapper.openOrderEnd()
 
     monkeypatch.setattr(
@@ -1714,6 +1798,7 @@ def test_cancel_pair_trace_records_callback_waits_without_order_identity(
         port=7497,
         client_id=17,
         timeout_seconds=1,
+        confirmed_cancelled_order_ids=frozenset({152}),
     )
 
     assert result.order_ids == (101, 102)
@@ -1743,6 +1828,7 @@ def test_cancel_pair_trace_records_callback_waits_without_order_identity(
         port=7497,
         client_id=17,
         timeout_seconds=1,
+        confirmed_cancelled_order_ids=frozenset({152}),
     ).order_ids == (101, 102)
 
 

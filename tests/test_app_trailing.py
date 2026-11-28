@@ -1180,7 +1180,7 @@ def test_trail_toolbar_cancel_and_position_exit_require_review(
         "Set all stops…",
         "Raise stops to B/E",
         "Cancel all exits",
-        "Sell all brackets now",
+        "Exit now",
     ):
         assert f'aria-label="{label}"' in page
     reviewed = client.post(workbench.path + "action", data={"action": action})
@@ -1288,6 +1288,37 @@ def test_position_exit_stops_if_position_changes_after_trail_cancellation(
     assert workbench._trailing_entries()[0].state == "CANCELLED_CONFIRMED"
     assert "1 of 1 exits confirmed cancelled" in workbench._message
     assert "Market sell was not submitted" in workbench._message
+
+
+def test_position_exit_warns_when_trail_cancellation_is_unconfirmed(
+    tmp_path, monkeypatch
+):
+    from ibkr_options_manager.execution import ExecutionOutcomeUnknown
+
+    workbench = _trailing_scenario_workbench(tmp_path, "working-trail")
+    service = workbench._paper_execution
+    assert service is not None
+    client = TestClient(workbench.app)
+    client.post(workbench.path + "action", data={"action": "market-exit-selected"})
+    client.post(workbench.path + "action", data={"action": "active-action-execute"})
+    assert workbench._active_action_verified
+
+    def cancel(*args, **kwargs):
+        raise ExecutionOutcomeUnknown("TWS did not acknowledge the trailing change")
+
+    markets = []
+    monkeypatch.setattr(service._transport, "change_trailing", cancel)
+    monkeypatch.setattr(
+        service._transport,
+        "submit_market",
+        lambda *args, **kwargs: markets.append(args),
+    )
+    client.post(workbench.path + "action", data={"action": "position-exit-confirm"})
+    assert markets == []
+    warning = workbench._protection_change_message
+    assert "Market sell was not submitted" in warning
+    assert "trail cancellation status is unconfirmed" in warning
+    assert "Last verified: 3 contracts held" in warning
 
 
 @pytest.mark.parametrize("terminal", [False, True])

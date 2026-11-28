@@ -254,29 +254,24 @@ def _tone(value: Decimal | None) -> str:
     )
 
 
-def _equity_chart(rows: tuple[JournalRow, ...]) -> Any:
-    closed = sorted(
-        (r for r in rows if r.realized_pnl is not None and r.exit_at is not None),
-        key=lambda r: (r.exit_at or 0, r.row_id),
-    )
-    if not closed:
-        return Div(
-            P(
-                "Your P&L graph starts with the first dated closed trade.",
-                cls="journal-muted",
-            ),
-            cls="journal-chart-empty",
-        )
-    currency = closed[0].contract.currency
+def _equity_chart(
+    rows: tuple[JournalRow, ...], *, currency: str, as_of: int
+) -> Any:
+    seconds_per_day = 86400
+    today = as_of // seconds_per_day * seconds_per_day
+    days = list(range(today - 29 * seconds_per_day, today + 1, seconds_per_day))
     daily: dict[int, Decimal] = {}
-    for row in closed:
-        day = (row.exit_at or 0) // 86400 * 86400
-        daily[day] = daily.get(day, D(0)) + (row.realized_pnl or D(0))
-    days = list(daily)
+    for row in rows:
+        if row.exit_at is None or row.realized_pnl is None:
+            continue
+        day = row.exit_at // seconds_per_day * seconds_per_day
+        if days[0] <= day <= today:
+            daily[day] = daily.get(day, D(0)) + row.realized_pnl
     values = []
     labels = []
     total = D(0)
-    for day, pnl in daily.items():
+    for day in days:
+        pnl = daily.get(day, D(0))
         total += pnl
         values.append(total)
         labels.append(
@@ -285,7 +280,7 @@ def _equity_chart(rows: tuple[JournalRow, ...]) -> Any:
     low, high = min(D(0), *values), max(D(0), *values)
     spread = max(high - low, D(1))
     fractions = [(value - low) / spread for value in values]
-    x_fractions = [D(day - days[0]) / max(days[-1] - days[0], 86400) for day in days]
+    x_fractions = [D(day - days[0]) / (days[-1] - days[0]) for day in days]
 
     def y(fraction: Decimal) -> float:
         return float(208 - fraction * 176)
@@ -297,7 +292,7 @@ def _equity_chart(rows: tuple[JournalRow, ...]) -> Any:
     return Div(
         Svg(
             Title(
-                "Daily cumulative gross realised P&L by UTC close date; excludes fees and FX"
+                "30-day cumulative gross realised P&L by UTC close date; excludes fees and FX"
             ),
             Text(
                 f"{high:,.0f}",
@@ -332,14 +327,15 @@ def _equity_chart(rows: tuple[JournalRow, ...]) -> Any:
                     aria_label=label,
                     aria_pressed="false",
                     data_equity_point=True,
+                    data_has_trades=str(days[i] in daily).lower(),
                     data_x_fraction=str(x_fraction),
                     data_day=str(days[i]),
                     data_y_fraction=str(fraction),
                     data_point_label=label,
                     data_day_label=stamp(days[i]),
-                    data_day_pnl=("+" if daily[days[i]] > 0 else "")
-                    + money(daily[days[i]], currency),
-                    data_day_tone=_tone(daily[days[i]]),
+                    data_day_pnl=("+" if daily.get(days[i], D(0)) > 0 else "")
+                    + money(daily.get(days[i], D(0)), currency),
+                    data_day_tone=_tone(daily.get(days[i], D(0))),
                     data_total_pnl=("+" if values[i] > 0 else "")
                     + money(values[i], currency),
                     data_total_tone=_tone(values[i]),
@@ -352,13 +348,13 @@ def _equity_chart(rows: tuple[JournalRow, ...]) -> Any:
             viewBox="0 0 770 240",
             preserveAspectRatio="none",
             role="group",
-            aria_label=f"Daily cumulative gross realised P&L in {currency}, by UTC close date. Inspect points with the pointer or keyboard.",
+            aria_label=f"30-day cumulative gross realised P&L in {currency}, by UTC close date. Inspect points with the pointer or keyboard.",
             cls="journal-equity-chart",
         ),
         Div(
-            Span(stamp(closed[0].exit_at)),
-            Span("Close date · UTC"),
-            Span(stamp(closed[-1].exit_at)),
+            Span(stamp(days[0])),
+            Span("Date · UTC"),
+            Span(stamp(days[-1])),
             cls="journal-chart-axis",
         ),
         Div(
@@ -443,6 +439,7 @@ def _equity_script() -> str:
           const totalValue = tooltip.querySelector('[data-equity-total-value]');
           totalValue.textContent = data.totalPnl;
           totalValue.className = data.totalTone;
+          tooltip.querySelector('[data-day-trades]').disabled = data.hasTrades !== 'true';
           tooltip.hidden = false;
           positionTooltip();
         };
@@ -685,7 +682,8 @@ def dashboard(
     error: str = "",
     active_positions: Any = None,
 ) -> Any:
-    trends = weekly_metric_trends(rows, as_of=int(datetime.now(UTC).timestamp()))
+    as_of = int(datetime.now(UTC).timestamp())
+    trends = weekly_metric_trends(rows, as_of=as_of)
     priced = tuple(
         row
         for row in rows
@@ -781,11 +779,11 @@ def dashboard(
         ),
         Div(
             Div(
-                Div(H2("Realised performance"), cls="journal-section-heading"),
+                Div(H2("Realised performance · Last 30 days"), cls="journal-section-heading"),
                 *(
                     Div(
                         Span(currency, cls="journal-caption"),
-                        _equity_chart(group),
+                        _equity_chart(group, currency=currency, as_of=as_of),
                         cls="journal-equity-group",
                     )
                     for currency, group in groups.items()

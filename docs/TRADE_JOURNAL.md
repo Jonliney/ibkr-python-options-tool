@@ -25,9 +25,11 @@ rehearsal scenarios and explicit `--con-id` launches still open Management.
   Flat trades are shown separately and excluded from the percentage denominator.
   Open/partially closed, unknown and unreconciled results are not wins or losses.
 - Gross realised P&L and the cumulative curve use only those closed-trade fills.
-  The curve groups completed trades by UTC close date, using real elapsed-day
-  spacing. Each point contains that day's gross realised P&L and the cumulative
-  total. Trades without a known close date are excluded from the curve.
+  The curve covers 30 UTC calendar days including today. Each point shows
+  gross realised P&L for that day and the cumulative total within the window.
+  Days without closes, including weekends and holidays, contribute zero and
+  carry the cumulative total forward. Trades need a known close date to
+  contribute to the curve.
 - Realised R:R compares the average losing trade's absolute loss with the
   average winning trade's gain: `1 : (average win / average loss)`. A £200 average
   loss and £200 average win gives 1:1. It is unavailable without both wins and

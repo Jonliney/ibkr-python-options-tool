@@ -5,15 +5,15 @@
 .journal-nav-tab, .journal-position-tab { height: 100%; border: 0; border-bottom: 2px solid transparent; padding: 0 .15rem; background: transparent; color: var(--muted-foreground); font-size: .875rem; font-weight: 500; cursor: pointer; }
 .journal-nav-tab:hover, .journal-position-tab:hover, .journal-back:hover, .journal-table-link:hover { color: var(--foreground); }
 .journal-nav-tab.is-active, .journal-position-tab.is-active { color: var(--foreground); border-bottom-color: var(--foreground); }
-.journal-shell > .grid { height: calc(100vh - 6.25rem); flex: 1; }
-.journal-position-layout { display: grid; grid-template-columns: 16rem minmax(0, 1fr) 19rem; flex: 1; min-height: 0; overflow: hidden; border-top: 1px solid var(--border); }
+.journal-view { display: flex; flex-direction: column; flex: 1; min-height: 0; border-top: 1px solid var(--border); }
+.journal-position-layout { display: grid; grid-template-columns: 16rem minmax(0, 1fr) 19rem; flex: 1; min-height: 0; overflow: hidden; }
 .journal-management { display: flex; flex-direction: column; min-height: 0; overflow: hidden; }
 .journal-management > .workspace-content { flex: 1; }
 .journal-position-tabs { display: flex; align-items: stretch; gap: 1.5rem; min-height: 2.8rem; height: 2.8rem; margin: 0 2rem; border-bottom: 1px solid var(--border); }
 .journal-position-tabs form { height: 100%; }
 .journal-position-tab:disabled { opacity: .4; cursor: not-allowed; }
 .journal-dashboard, .journal-analysis { min-width: 0; min-height: 0; overflow-y: auto; padding: 2rem 2.5rem; scrollbar-color: #525252 transparent; scrollbar-width: thin; }
-.journal-dashboard { flex: 1; width: 100%; border-top: 1px solid var(--border); }
+.journal-dashboard { flex: 1; width: 100%; }
 .journal-analysis { width: 100%; max-width: 80rem; margin-inline: auto; padding: 1.5rem 2rem; }
 .journal-analysis-sidebar { display: flex; flex-direction: column; min-width: 0; min-height: 0; overflow: hidden; border-left: 1px solid var(--border); background: color-mix(in srgb, var(--card) 30%, transparent); }
 .journal-analysis-statistics { min-height: 0; overflow-y: auto; padding: 0 1rem 1rem; scrollbar-color: #525252 transparent; scrollbar-width: thin; }
@@ -126,6 +126,7 @@
 .journal-interactive-equity { position: relative; display: flex; flex-direction: column; flex: 1; width: 100%; min-width: 0; min-height: 0; }
 .journal-interactive-equity .journal-equity-chart { flex: 1; width: 100%; height: 0; min-height: 19rem; }
 .journal-equity-point, .journal-price-point { fill: #6ee7b7; cursor: pointer; outline: none; }
+.journal-equity-point[data-has-trades="false"]:not(.is-selected, :focus-visible) { fill: transparent; }
 .journal-price-point { opacity: 0; pointer-events: none; }
 .journal-price-point.is-selected { opacity: 1; }
 :is(.journal-equity-point,.journal-price-point):is(.is-selected,:focus-visible) { fill: var(--foreground); stroke-width: 2; r: 5.5; }
@@ -188,7 +189,8 @@
 .journal-entry-insight .journal-move-status { margin: 0; }
 .journal-entry-insight .journal-move-scope { margin: .25rem 0 1.25rem; max-width: none; }
 
-.journal-active-positions { padding: 1.5rem 0 1.5rem 1.75rem; border-left: 1px solid var(--border); }
+.journal-chart-layout > #position-inventory { border-left: 1px solid var(--border); }
+.journal-active-positions { padding: 1.5rem 0 1.5rem 1.75rem; }
 .journal-active-position { width: 100%; height: auto; min-height: 4.5rem; display: flex; justify-content: space-between; gap: 1rem; padding: .85rem .5rem; border-radius: 0; border-bottom: 1px solid var(--border); text-align: left; }
 .journal-active-contract { min-width: 0; flex: 1; }
 .journal-active-contract .journal-contract { white-space: normal; }

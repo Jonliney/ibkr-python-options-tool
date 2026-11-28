@@ -1,6 +1,7 @@
 """Deterministic paper snapshot and plan builders shared by test layers."""
 
 from dataclasses import replace
+from datetime import UTC, datetime
 from decimal import Decimal
 
 from ibkr_options_manager.domain import (
@@ -62,6 +63,9 @@ def _snapshot(*, read_only_api: bool = False) -> BrokerSnapshot:
             exchange="SMART",
             bands=(PriceBand(Decimal("0"), Decimal("0.05")),),
         ),
+        server_time=int(datetime(2026, 9, 16, 15, tzinfo=UTC).timestamp()),
+        liquid_hours="20260916:0830-20260916:1500",
+        hours_time_zone="US/Central",
     )
 
 
